@@ -1,0 +1,172 @@
+from __future__ import annotations
+
+import json
+import hashlib
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+import pandas as pd
+
+from connectors.config import env, load_dotenv
+
+
+load_dotenv()
+
+
+_AI_RESULT_CACHE: dict[str, tuple[float, str]] = {}
+_AI_RESULT_CACHE_LOCK = threading.RLock()
+
+
+def clear_ai_result_cache() -> None:
+    with _AI_RESULT_CACHE_LOCK:
+        _AI_RESULT_CACHE.clear()
+
+
+def _local_market_read(index_frame: pd.DataFrame, notable_frame: pd.DataFrame) -> str:
+    if index_frame.empty:
+        return "Market index data is not available yet. Connect market data providers and refresh before running GPT analysis."
+
+    leaders = index_frame.sort_values("recent_return_pct", ascending=False).head(2)
+    laggards = index_frame.sort_values("recent_return_pct").head(2)
+    leader_text = ", ".join(f"{row.symbol} {row.recent_return_pct:.2f}%" for row in leaders.itertuples())
+    laggard_text = ", ".join(f"{row.symbol} {row.recent_return_pct:.2f}%" for row in laggards.itertuples())
+    alert_count = 0 if notable_frame.empty else int((notable_frame["alert_level"] != "Normal").sum())
+    return (
+        "Local fallback analysis: current index tone is mixed. "
+        f"Relative leaders: {leader_text}. Relative laggards: {laggard_text}. "
+        f"Watchlist alert count: {alert_count}. Add OPENAI_API_KEY to enable GPT narrative analysis."
+    )
+
+
+def _call_openai_text(task_payload: dict[str, Any], system_prompt: str, max_output_tokens: int = 850) -> str:
+    api_key = env("OPENAI_API_KEY")
+    if not api_key:
+        return "GPT is not configured. Add OPENAI_API_KEY to enable premium narrative analysis."
+
+    model = env("OPENAI_MODEL", "gpt-5.6-sol")
+    cache_material = json.dumps(
+        {"model": model, "system": system_prompt, "task": task_payload, "max_output_tokens": max_output_tokens},
+        default=str,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    cache_key = hashlib.sha256(cache_material).hexdigest()
+    cache_seconds = max(10.0, float(env("AI_RESULT_CACHE_SECONDS", "60") or 60))
+    now = time.time()
+    with _AI_RESULT_CACHE_LOCK:
+        cached = _AI_RESULT_CACHE.get(cache_key)
+        if cached and now - cached[0] < cache_seconds:
+            return cached[1]
+    payload: dict[str, Any] = {
+        "model": model,
+        "input": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": json.dumps(task_payload, default=str)},
+        ],
+        "max_output_tokens": max(16, int(max_output_tokens)),
+    }
+    request = urllib.request.Request(
+        "https://api.openai.com/v1/responses",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=35) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        return f"GPT analysis failed: HTTP {exc.code}. {detail[:320]}"
+    except Exception as exc:
+        return f"GPT analysis failed: {exc}"
+
+    if data.get("output_text"):
+        result = str(data["output_text"]).strip()
+        with _AI_RESULT_CACHE_LOCK:
+            _AI_RESULT_CACHE[cache_key] = (now, result)
+        return result
+    chunks: list[str] = []
+    for item in data.get("output", []):
+        for content in item.get("content", []):
+            if content.get("type") in {"output_text", "text"}:
+                chunks.append(str(content.get("text", "")))
+    result = "\n".join(part for part in chunks if part).strip() or "GPT returned no readable analysis."
+    if result != "GPT returned no readable analysis.":
+        with _AI_RESULT_CACHE_LOCK:
+            _AI_RESULT_CACHE[cache_key] = (now, result)
+    return result
+
+
+def analyze_market_with_gpt(index_frame: pd.DataFrame, notable_frame: pd.DataFrame, news_frame: pd.DataFrame) -> str:
+    """Return a concise client-facing market analysis.
+
+    The app remains usable without an OpenAI key; in that case it returns a deterministic local summary.
+    """
+
+    if not env("OPENAI_API_KEY"):
+        return _local_market_read(index_frame, notable_frame)
+    return _call_openai_text(
+        {
+            "index_data": index_frame.head(20).to_dict(orient="records"),
+            "notable_watchlist_data": notable_frame.head(20).to_dict(orient="records"),
+            "hot_news": news_frame.head(20).to_dict(orient="records"),
+            "task": "Summarize current market tone, key risks, and what kind of trades AI portfolios should favor.",
+        },
+        (
+            "You are a cautious premium market analyst. Produce concise educational analysis only. "
+            "Do not claim certainty. Mention that trade ideas require user confirmation."
+        ),
+        max_output_tokens=750,
+    )
+
+
+def analyze_technical_with_gpt(symbol: str, indicator_frame: pd.DataFrame, score_frame: pd.DataFrame, latest_row: dict[str, Any]) -> str:
+    return _call_openai_text(
+        {
+            "symbol": symbol,
+            "indicator_snapshot": indicator_frame.head(30).to_dict(orient="records"),
+            "bias_score": score_frame.head(20).to_dict(orient="records"),
+            "latest_market_features": latest_row,
+            "task": "Explain the technical setup in plain English for a user reviewing a paper-trading research app.",
+        },
+        (
+            "You are a premium technical market analyst. Explain MACD, RSI, VWAP, ADX, Bollinger, trend, and risk in plain English. "
+            "Be specific, cautious, and concise. Do not provide guaranteed outcomes or financial advice."
+        ),
+    )
+
+
+def analyze_portfolio_with_gpt(plan_frame: pd.DataFrame, trades_frame: pd.DataFrame, opportunities_frame: pd.DataFrame) -> str:
+    return _call_openai_text(
+        {
+            "portfolio_plan": plan_frame.head(80).to_dict(orient="records"),
+            "current_paper_trades": trades_frame.head(120).to_dict(orient="records"),
+            "opportunity_ranking": opportunities_frame.head(80).to_dict(orient="records"),
+            "task": "Explain why the AI portfolios are allocated this way, what risks stand out, and what the user should monitor next.",
+        },
+        (
+            "You are a premium AI portfolio analyst for a paper-trading research app. Explain allocations, long/short exposure, risk, and confidence. "
+            "Make it understandable to a non-professional user. Clearly state this is simulation/research, not financial advice."
+        ),
+        max_output_tokens=950,
+    )
+
+
+def analyze_validation_with_gpt(kpi_frame: pd.DataFrame, agent_frame: pd.DataFrame, evolution_frame: pd.DataFrame, portfolio_frame: pd.DataFrame) -> str:
+    return _call_openai_text(
+        {
+            "validation_kpis": kpi_frame.to_dict(orient="records"),
+            "agent_validation": agent_frame.head(40).to_dict(orient="records"),
+            "evolution_model_validation": evolution_frame.head(40).to_dict(orient="records"),
+            "portfolio_validation": portfolio_frame.head(40).to_dict(orient="records"),
+            "task": "Explain whether the AI system currently looks trustworthy based on paper-trading validation evidence.",
+        },
+        (
+            "You are a cautious model validation analyst. Explain what evidence is strong, weak, missing, or too early. "
+            "Avoid hype. Emphasize paper-trading limits and what data needs to accumulate before trust improves."
+        ),
+        max_output_tokens=900,
+    )

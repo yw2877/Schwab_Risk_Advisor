@@ -1,0 +1,25 @@
+name: Python Shiny CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Compile application
+        run: python -m compileall -q app.py connectors engine scripts
+      - name: Test real-time architecture
+        run: python -m scripts.test_realtime_architecture
+      - name: Test simulation engines
+        run: python -m scripts.test_simulation_engines
+      - name: Deployment preflight
+        run: python -m scripts.deploy_preflight
