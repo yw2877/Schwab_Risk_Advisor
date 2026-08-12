@@ -720,7 +720,7 @@ def ensemble_probability(ensemble: pd.DataFrame) -> float:
     return float(value) / 100
 
 
-def tradingview_iframe(symbol_text: str, height: int = 520):
+def tradingview_iframe(symbol_text: str, height: int = 520, locale: str = "en"):
     src = (
         "https://s.tradingview.com/widgetembed/?"
         + urllib.parse.urlencode(
@@ -729,7 +729,7 @@ def tradingview_iframe(symbol_text: str, height: int = 520):
                 "interval": "60",
                 "theme": "light",
                 "style": "1",
-                "locale": "en",
+                "locale": locale,
                 "timezone": "America/New_York",
                 "session": "extended",
                 "toolbar_bg": "#f1f3f6",
@@ -788,7 +788,7 @@ def market_judgment_cn(opportunities: pd.DataFrame, notable: pd.DataFrame) -> st
         tone = "偏多" if long_count > short_count else "偏防御/可做空" if short_count > long_count else "多空均衡"
         return (
             f"当前 AI 语气为{tone}。扫描范围内有 {long_count} 个做多候选和 {short_count} 个做空候选，"
-            f"平均机会分数为 {avg_score:.2f}。最高候选：{top['symbol']} {top['selected_side']}。"
+            f"平均机会分数为 {avg_score:.2f}。最高候选：{top['symbol']} {zh_action(top['selected_side'])}。"
         )
     high_alerts = 0 if notable.empty or "alert_level" not in notable else int((notable["alert_level"] == "High").sum())
     watch_alerts = 0 if notable.empty or "alert_level" not in notable else int((notable["alert_level"] == "Watch").sum())
@@ -800,10 +800,46 @@ def zh_reason(text: str) -> str:
         "Agent vote is net bullish and model probability supports it.": "Agent 投票净偏多，模型概率支持该方向。",
         "Agent vote is net bearish and model probability supports it.": "Agent 投票净偏空，模型概率支持该方向。",
         "Short/medium momentum is positive and ADX supports trend strength.": "短中期动量为正，ADX 支持趋势强度。",
+        "Short/medium momentum is negative and ADX supports trend strength.": "短中期动量为负，ADX 支持趋势强度。",
+        "MA trend stack, MACD, and VWAP are bullish.": "均线结构、MACD 和 VWAP 偏多。",
         "MA trend stack, MACD, and VWAP are bearish.": "均线结构、MACD 和 VWAP 偏空。",
         "No long/short agent produced an actionable signal.": "当前没有 agent 产生可执行的多空信号。",
+        "Trend indicators are mixed.": "趋势指标多空混合。",
+        "RSI, Bollinger %B, and stochastic show oversold conditions.": "RSI、Bollinger %B 和随机指标显示超卖。",
+        "RSI, Bollinger %B, and stochastic show overbought conditions.": "RSI、Bollinger %B 和随机指标显示超买。",
+        "Reversion indicators are neutral.": "均值回归指标处于中性。",
+        "Price broke the 20-bar high with volume and MACD confirmation.": "价格突破 20 根 K 线高点，并得到成交量和 MACD 确认。",
+        "Price broke the 20-bar low with volume and MACD confirmation.": "价格跌破 20 根 K 线低点，并得到成交量和 MACD 确认。",
+        "No confirmed range breakout.": "当前没有得到确认的区间突破。",
+        "Momentum or ADX is not aligned enough.": "动量或 ADX 尚未形成足够一致的信号。",
+        "Aggregate news sentiment is materially positive.": "综合新闻情绪明显偏多。",
+        "Aggregate news sentiment is materially negative.": "综合新闻情绪明显偏空。",
+        "News sentiment is mixed or neutral.": "新闻情绪多空混合或处于中性。",
+        "Event/news, volatility, or ATR risk is elevated.": "事件、新闻、波动率或 ATR 风险升高。",
+        "No major event-risk block and model is constructive.": "没有重大事件风险阻碍，模型判断偏积极。",
+        "No decisive event-risk signal.": "当前没有明确的事件风险信号。",
+        "Realized volatility or ATR is above risk threshold.": "已实现波动率或 ATR 高于风险阈值。",
+        "Volatility is controlled and model is mildly bullish.": "波动率可控，模型轻度偏多。",
+        "Volatility is controlled and model is mildly bearish.": "波动率可控，模型轻度偏空。",
+        "Volatility does not support aggressive exposure.": "当前波动率不支持激进仓位。",
+        "Multiple risk agents advise reducing exposure.": "多个风险 Agent 建议降低敞口。",
+        "Agents are mixed; no high-conviction consensus.": "各 Agent 意见分化，尚未形成高置信度共识。",
+        "Not enough market history yet.": "市场历史数据暂时不足。",
     }
     return replacements.get(str(text), str(text))
+
+
+def zh_agent(text: str) -> str:
+    return {
+        "Trend Agent": "趋势 Agent",
+        "Mean Reversion Agent": "均值回归 Agent",
+        "Breakout Agent": "突破 Agent",
+        "Momentum Agent": "动量 Agent",
+        "News Sentiment Agent": "新闻情绪 Agent",
+        "Event Risk Agent": "事件风险 Agent",
+        "Volatility Risk Agent": "波动风险 Agent",
+        "Meta Ensemble Agent": "综合决策 Agent",
+    }.get(str(text), str(text))
 
 
 def zh_action(text: str) -> str:
@@ -811,6 +847,13 @@ def zh_action(text: str) -> str:
         "Simulated Buy / Long": "模拟买入 / 做多",
         "Simulated Sell Short": "模拟卖空 / 做空",
         "Hold / No trade": "持有 / 不交易",
+        "LONG": "做多",
+        "SHORT": "做空",
+        "HOLD": "持有 / 观望",
+        "OPEN_LONG": "建立多头",
+        "OPEN_SHORT": "建立空头",
+        "REDUCE_RISK": "降低风险敞口",
+        "FLAT": "空仓",
     }
     return mapping.get(str(text), str(text))
 
@@ -874,6 +917,98 @@ def zh_direction(text: str) -> str:
     value = value.replace("long", "做多")
     value = value.replace("short", "做空")
     return value
+
+
+def zh_market_source(text: str) -> str:
+    value = str(text or "")
+    replacements = {
+        "Schwab WebSocket": "Schwab 实时流",
+        "Schwab REST fallback": "Schwab REST 降级行情",
+        "Multi-source news providers": "多来源新闻数据",
+        "Waiting for refresh": "等待刷新",
+        "No active market data provider": "暂无可用行情数据源",
+    }
+    for source, translated in replacements.items():
+        value = value.replace(source, translated)
+    return value
+
+
+def zh_dynamic_message(text: str) -> str:
+    value = str(text or "")
+    exact = {
+        "Click Refresh data or Run AI scan to load live news.": "点击“刷新数据”或“运行 AI 扫描”以加载实时新闻。",
+        "Market universe scan is ready.": "市场范围扫描已就绪。",
+        "AI evolution engine is ready. Run a cycle to update model weights.": "AI 进化引擎已就绪。运行一次进化周期即可更新模型权重。",
+        "Run GPT analysis after refreshing market intelligence.": "刷新市场信息后，可运行 GPT 市场分析。",
+        "Schwab read-only account view is ready. Click refresh to load balances, positions, and recent orders.": "Schwab 只读账户页面已就绪。点击刷新即可加载余额、持仓和近期订单。",
+        "No current evolution predictions yet.": "暂无当前进化模型预测。",
+        "No prediction memory yet.": "暂无预测历史记录。",
+        "No index data loaded yet.": "暂未加载指数数据。",
+        "Not enough data to train models.": "数据不足，暂时无法训练模型。",
+        "No ensemble output yet.": "暂无集成模型输出。",
+        "No active market data provider": "暂无可用行情数据源",
+        "Waiting for refresh": "等待刷新",
+        "Authenticated and streaming shared Schwab equity quotes.": "已通过 Schwab 验证，正在接收共享股票实时报价。",
+        "Shared Schwab REST fallback is serving the latest available quotes.": "当前由共享 Schwab REST 降级通道提供最新可用报价。",
+        "No symbols are currently subscribed for live quotes.": "当前没有需要订阅实时行情的股票。",
+        "Margin simulation is ready.": "保证金模拟已就绪。",
+        "User manual paper order": "用户自主模拟订单",
+        "No validation records yet.": "暂无验证记录。",
+        "No paper agent trades yet. Run AI paper trading to build validation history.": "暂无 AI 策略模拟交易。请先运行 AI 模拟交易以积累验证记录。",
+        "No AI portfolio paper trades yet. Build and apply a portfolio plan first.": "暂无 AI 组合模拟交易。请先构建并应用组合计划。",
+        "No evolution prediction memory yet. Run AI intelligence or evolution cycles first.": "暂无进化模型预测记录。请先运行 AI 市场分析或进化周期。",
+        "Evolution predictions exist, but none have reached their validation horizon yet.": "已有进化模型预测，但目前还没有预测达到验证期限。",
+        "All AI agent paper trades, realized plus unrealized.": "全部 AI 策略模拟交易，包括已实现和未实现盈亏。",
+        "AI portfolio manager paper positions.": "AI 组合管理器建立的模拟持仓。",
+        "Current simulated agent exposure.": "当前 AI 策略模拟敞口。",
+        "Current simulated portfolio exposure.": "当前 AI 组合模拟敞口。",
+        "Current paper portfolio holdings.": "当前模拟组合持仓。",
+        "Simulated market exposure.": "模拟市场敞口。",
+        "Realized plus unrealized paper P&L.": "模拟交易的已实现与未实现盈亏合计。",
+        "Weighted output from model table.": "模型表中各模型的加权输出。",
+        "Mean reversion and risk input.": "均值回归和风险判断输入。",
+        "Trend-following input.": "趋势跟随判断输入。",
+        "Will connect through Schwab/FMP/another calendar source later.": "后续将通过 Schwab、FMP 或其他财经日历数据源连接。",
+        "Rate-sensitive stocks should be monitored through a calendar API before production.": "正式发布前，应通过财经日历 API 监控利率敏感股票。",
+        "Macro surprises can move rates and financial stocks.": "宏观数据意外可能推动利率和金融股波动。",
+        "Triggered through news NLP keywords such as SEC, FINRA, lawsuit, investigation.": "通过 SEC、FINRA、诉讼、调查等新闻 NLP 关键词触发。",
+    }
+    if value in exact:
+        return exact[value]
+    replacements = {
+        "active sources": "个有效来源",
+        "failed": "失败",
+        "all market data providers": "全部行情数据源",
+        "all news providers": "全部新闻数据源",
+        "No live news provider returned data": "暂无新闻数据源返回实时内容",
+        "Scan complete": "扫描完成",
+        "symbols": "只股票",
+        "errors": "个错误",
+        "Live order submitted": "真实订单已提交",
+        "Live order failed": "真实订单提交失败",
+        "Automatic AI paper liquidation closed": "AI 模拟自动平仓已关闭",
+        "positions after a maintenance margin deficit.": "个仓位，原因是维持保证金不足。",
+        " closed paper trades.": " 笔已平仓模拟交易。",
+        " resolved evolution predictions.": " 条已验证的进化模型预测。",
+        " closed portfolio trades.": " 笔已平仓组合交易。",
+        "Last candle:": "最新 K 线：",
+        " rows loaded": " 行数据已加载",
+        "weight ": "权重 ",
+        "score=": "分数=",
+        "keywords=": "关键词=",
+    }
+    for source, translated in replacements.items():
+        value = value.replace(source, translated)
+    return value
+
+
+def zh_alert_level(text: str) -> str:
+    return {
+        "High": "高",
+        "Watch": "观察",
+        "Normal": "正常",
+        "Low": "低",
+    }.get(str(text), str(text))
 
 
 def user_visible_ai_trades(trades: pd.DataFrame) -> pd.DataFrame:
@@ -1162,7 +1297,8 @@ app_ui = ui.page_fluid(
         document.addEventListener('click', function(event) {
           const link = event.target.closest('.navbar a.nav-link');
           if (!link) return;
-          const label = (link.textContent || '').trim().toLowerCase()
+          const routeValue = link.getAttribute('data-value') || link.dataset.enText || link.textContent || '';
+          const label = routeValue.trim().toLowerCase()
             .replace(/&/g, 'and')
             .replace(/[^a-z0-9]+/g, '-')
             .replace(/^-|-$/g, '');
@@ -1278,18 +1414,122 @@ app_ui = ui.page_fluid(
             "Risk Mode": "风险模式",
             "Last Close": "最新收盘",
             "5D Return": "5日收益",
-            "Ensemble Up Prob": "集成上涨概率"
+            "Ensemble Up Prob": "集成上涨概率",
+            "AI Agent Signals": "AI 智能体信号",
+            "AI Agent Validation": "AI 智能体验证",
+            "AI Evolution": "AI 进化",
+            "AI Opportunity Debug": "AI 机会调试",
+            "AI Paper Trading": "AI 模拟交易",
+            "AI Portfolio Validation": "AI 组合验证",
+            "Agent Trust Scores": "智能体可信度评分",
+            "Analyze with GPT": "使用 GPT 分析",
+            "Backtest": "回测",
+            "Balances": "账户余额",
+            "Bias Score": "偏向评分",
+            "Bootstrap bars": "重采样 K 线数",
+            "Connection Status": "连接状态",
+            "Cumulative Paper P&L": "累计模拟盈亏",
+            "Cumulative validation P&L": "累计验证盈亏",
+            "Current Draft": "当前订单草稿",
+            "Data Health": "数据健康状态",
+            "Event Risk": "事件风险",
+            "Evolution Model Validation": "进化模型验证",
+            "Evolved Ensemble Decision": "进化集成决策",
+            "Execution Boundary": "执行边界",
+            "Famous Stocks": "热门股票",
+            "GPT Client Analysis": "GPT 市场解读",
+            "GPT analysis summarizes the current data snapshot. It does not replace independent research or personal risk controls.": "GPT 分析会总结当前数据快照，但不能代替独立研究和个人风险控制。",
+            "Generate order draft": "生成订单草稿",
+            "I confirm this draft": "我确认该订单草稿",
+            "Index / ETF proxies": "指数 / ETF 参考标的",
+            "Indicator Snapshot": "指标快照",
+            "K-Line + MACD View": "K 线与 MACD 图",
+            "Latest Model Predictions": "最新模型预测",
+            "Limit price": "限价",
+            "Linked Accounts": "已连接账户",
+            "Live paper P&L since latest Build click": "最近一次构建后的实时模拟盈亏",
+            "Manual Trade Draft": "用户模拟订单草稿",
+            "Market + K Line": "行情与 K 线",
+            "Market Data": "市场数据",
+            "Max order value": "单笔订单金额上限",
+            "Max quantity": "最大数量",
+            "Min move to count direction": "判定方向的最小涨跌幅",
+            "Model Confidence": "模型置信度",
+            "Model probability alert": "模型概率预警",
+            "Models": "模型",
+            "News NLP": "新闻 NLP",
+            "Open + Closed Simulated Trades": "开放与已平仓模拟交易",
+            "Order Log": "订单日志",
+            "Paper mode": "模拟模式",
+            "Performance Summary": "表现摘要",
+            "Plain-English Technical Read": "技术指标通俗解读",
+            "Portfolio Risk": "组合风险",
+            "Positions": "持仓",
+            "Prediction Memory": "预测记录",
+            "Prediction horizon bars": "预测周期 K 线数",
+            "Price above": "价格高于",
+            "Price below": "价格低于",
+            "Proceed carefully. Every live order still requires draft review and explicit confirmation.": "请谨慎操作。每笔真实订单仍需审核草稿并明确确认。",
+            "Provider Status": "数据源状态",
+            "Read-Only Account View": "只读账户视图",
+            "Readable technical signal modules computed in Python from market data, independent from TradingView widgets.": "技术信号由 Python 根据市场数据计算，不依赖 TradingView 组件。",
+            "Recent Orders": "最近订单",
+            "Recent order days": "最近订单天数",
+            "Refresh account data": "刷新账户数据",
+            "Risk Checks": "风险检查",
+            "Run AI simulation step": "运行 AI 模拟步骤",
+            "Run evolution cycle": "运行进化周期",
+            "Run watchlist paper cycle": "运行自选股模拟周期",
+            "Schwab Payload Preview": "Schwab 数据预览",
+            "Self-Evolving Model Pool": "自进化模型池",
+            "Short Trust Read": "简要可信度解读",
+            "Sim quantity per strategy": "每个策略的模拟数量",
+            "Start here: refresh intelligence, review market/news context, then choose whether to inspect AI paper recommendations.": "从这里开始：刷新市场信息，查看行情和新闻背景，再决定是否查看 AI 模拟交易建议。",
+            "Stop loss": "止损",
+            "Strategy Replay": "策略回放",
+            "Submit confirmed draft": "提交已确认草稿",
+            "Symbol validation clean": "股票代码验证通过",
+            "Take profit": "止盈",
+            "Technical Indicators": "技术指标",
+            "The AI scans the selected universe plus any symbols you add. The broad universe is a local liquid tradable sample for development; production all-stock scanning will use a live symbol master and scheduled batch scans.": "AI 会扫描所选市场范围和你额外添加的股票。开发环境使用本地高流动性可交易样本；正式部署将使用实时股票目录和定时分批扫描。",
+            "This execution feature is still under development. Schwab account access is read-only here; AI recommendations remain paper/simulation outputs unless live trading is explicitly enabled and the user confirms an order.": "真实下单功能仍在开发中。当前 Schwab 账户仅供只读访问；除非明确启用真实交易且用户确认订单，AI 建议仍只用于模拟。",
+            "Track whether AI portfolio signals are proving themselves through paper P&L, model prediction memory, and portfolio validation.": "通过模拟盈亏、模型预测记录和组合验证，跟踪 AI 组合信号是否经得起验证。",
+            "TradingView / Index Inputs": "TradingView / 指数输入",
+            "TradingView symbol": "TradingView 标的",
+            "Validation KPIs": "验证关键指标",
+            "Validation history": "验证历史",
+            "Validation improves as the app records more paper trades and resolved predictions. Early results should be treated as learning-stage evidence.": "随着系统记录更多模拟交易和已验证预测，验证结果会逐步可靠。早期数据只能视为学习阶段的参考。",
+            "Volatility alert": "波动率预警",
+            "Schwab username, password, and 2FA must only be entered on Schwab's official OAuth page.": "Schwab 用户名、密码和两步验证信息只能在 Schwab 官方 OAuth 页面输入。",
+            "This app is paper-first. Live trading remains locked unless explicitly enabled and tested.": "本应用以模拟交易为主。除非明确启用并完成测试，真实交易将始终保持锁定。",
+            "AI agents produce signals and drafts; the user must confirm before any live order is submitted.": "AI 智能体只生成信号和订单草稿；任何真实订单提交前都必须由用户确认。",
+            "Warning: This app is for research and education only. AI output is not financial advice, may be wrong, and creates no liability for trading losses. Live orders require user review and confirmation.": "风险提示：本应用仅用于研究和教育。AI 输出不构成投资建议，可能存在错误，不对交易损失承担责任。真实订单必须由用户审核并确认。"
           }
+        };
+        const placeholderTranslations = {
+          "Type ticker or company name": "搜索股票代码或公司",
+          "Type ticker/company, then press Enter": "搜索股票代码或公司，输入后按回车",
+          "Type ticker": "输入股票代码",
+          "Type ticker or company": "搜索股票代码或公司",
+          "Search ticker/company or type any ticker": "搜索股票代码或公司，也可直接输入代码"
         };
         function translateStaticText(lang) {
           const zh = appTranslations.zh;
-          const nodes = document.querySelectorAll('h2,h4,p,label,button,a,.nav-link,.navbar-brand,.label,.control-section-title,.short-toggle-label');
+          const nodes = document.querySelectorAll('h1,h2,h3,h4,h5,p,label,button,a,li,.nav-link,.navbar-brand,.label,.big-symbol,.control-section-title,.short-toggle-label');
           nodes.forEach(function(node) {
-            if (node.querySelector && node.querySelector('input,select,textarea')) return;
+            // Never replace a container's textContent: doing so removes its links,
+            // inputs, icons, and the Bootstrap/Shiny navigation behavior attached to them.
+            if (node.children && node.children.length > 0) return;
             const current = (node.textContent || '').trim();
-            if (!node.dataset.enText) node.dataset.enText = current;
+            if (!node.dataset.enText && zh[current]) node.dataset.enText = current;
             const en = node.dataset.enText;
-            node.textContent = lang === 'zh' && zh[en] ? zh[en] : en;
+            if (en) node.textContent = lang === 'zh' && zh[en] ? zh[en] : en;
+          });
+          document.querySelectorAll('input[placeholder],textarea[placeholder]').forEach(function(node) {
+            const current = node.getAttribute('placeholder') || '';
+            if (!node.dataset.enPlaceholder && placeholderTranslations[current]) node.dataset.enPlaceholder = current;
+            const en = node.dataset.enPlaceholder;
+            if (en) node.setAttribute('placeholder', lang === 'zh' ? placeholderTranslations[en] : en);
           });
         }
         document.addEventListener('change', function(event) {
@@ -1298,6 +1538,10 @@ app_ui = ui.page_fluid(
         document.addEventListener('shiny:value', function() {
           const picker = document.getElementById('language');
           if (picker) setTimeout(function(){ translateStaticText(picker.value); }, 0);
+        });
+        document.addEventListener('DOMContentLoaded', function() {
+          const picker = document.getElementById('language');
+          if (picker) translateStaticText(picker.value);
         });
         """
     ),
@@ -1800,6 +2044,234 @@ def server(input: Inputs, output: Outputs, session: Session):
     def on_portfolio_subpage(*names: str) -> bool:
         return on_main_nav("AI Simulated Portfolios") and str(input.portfolio_subpage() or "Build & Live") in names
 
+    column_labels_zh = {
+        "Date": "日期",
+        "timestamp": "时间",
+        "created_at": "创建时间",
+        "updated_at": "更新时间",
+        "resolved_at": "验证时间",
+        "message": "说明",
+        "metric": "指标",
+        "value": "数值",
+        "note": "说明",
+        "symbol": "股票代码",
+        "title": "新闻标题",
+        "source": "来源",
+        "provider": "数据源",
+        "published": "发布时间",
+        "status": "状态",
+        "model": "模型",
+        "strategy": "策略",
+        "portfolio": "组合",
+        "profile": "组合类型",
+        "side": "方向",
+        "direction": "方向",
+        "action": "操作",
+        "quantity": "数量",
+        "weight": "权重",
+        "score": "分数",
+        "confidence": "置信度",
+        "probability": "概率",
+        "accuracy": "准确率",
+        "precision": "精确率",
+        "prediction": "预测",
+        "actual": "实际结果",
+        "reason": "原因",
+        "rationale": "判断依据",
+        "risk": "风险",
+        "risk_label": "风险等级",
+        "alert_level": "预警等级",
+        "indicator": "技术指标",
+        "interpretation": "解读",
+        "component": "组成项",
+        "bias": "偏向",
+        "entry_price": "建仓价",
+        "current_price": "当前价",
+        "last_price": "最新价",
+        "limit_price": "限价",
+        "unrealized_pnl": "未实现盈亏",
+        "realized_pnl": "已实现盈亏",
+        "total_pnl": "总盈亏",
+        "win_rate": "胜率",
+        "max_drawdown": "最大回撤",
+        "gross_notional": "总名义敞口",
+        "market_value": "市值",
+        "buying_power": "购买力",
+        "cash": "现金",
+        "account": "账户",
+        "account_number": "账户编号",
+        "order_id": "订单编号",
+        "order_type": "订单类型",
+        "duration": "有效期",
+        "recent_return_pct": "近期收益率（%）",
+        "annualized_vol_pct": "年化波动率（%）",
+        "market_source": "行情来源",
+        "last_candle": "最新 K 线时间",
+        "area": "类别",
+        "agent": "AI 策略",
+        "model_name": "模型名称",
+        "correct": "是否正确",
+        "exit_price": "平仓价",
+        "realized_return": "已实现收益率",
+        "open_trades": "打开交易数",
+        "closed_trades": "已平仓交易数",
+        "avg_return": "平均收益率",
+        "max_drawdown_like": "近似最大回撤",
+        "validation_status": "验证状态",
+        "resolved_predictions": "已验证预测数",
+        "avg_realized_return": "平均已实现收益率",
+        "signal": "信号",
+        "detail": "详情",
+        "event_type": "事件类型",
+        "positions": "持仓数",
+        "portfolio_weight": "组合权重",
+        "concentration_flag": "集中度提示",
+        "hash_value": "账户哈希值",
+    }
+
+    cell_labels_zh = {
+        "OPEN": "持仓中",
+        "CLOSED": "已平仓",
+        "BLOCKED": "已拦截",
+        "LONG": "做多",
+        "SHORT": "做空",
+        "BUY": "买入",
+        "SELL": "卖出",
+        "BUY_TO_OPEN": "买入建立多头",
+        "SELL_TO_CLOSE": "卖出平掉多头",
+        "SELL_SHORT": "卖空建立空头",
+        "BUY_TO_COVER": "买入平掉空头",
+        "MARKET": "市价单",
+        "LIMIT": "限价单",
+        "Bullish": "偏多",
+        "Bearish": "偏空",
+        "Bearish / Risk": "偏空 / 风险",
+        "Neutral": "中性",
+        "Oversold": "超卖",
+        "Overbought": "超买",
+        "Signal line reference": "信号线参考",
+        "Momentum weakening": "动能减弱",
+        "Fast trend": "快速趋势",
+        "Slow trend": "慢速趋势",
+        "Near upper band": "接近上轨",
+        "Inside band": "位于布林带内",
+        "Volatility band width": "波动区间宽度",
+        "Range risk": "波动幅度风险",
+        "Below VWAP": "低于 VWAP",
+        "Above VWAP": "高于 VWAP",
+        "Trending": "趋势明显",
+        "Normal volume": "成交量正常",
+        "Trend": "趋势",
+        "Bollinger": "布林带",
+        "High": "高",
+        "Watch": "观察",
+        "Normal": "正常",
+        "Ready": "已就绪",
+        "Pending": "等待中",
+        "Available": "可用",
+        "Unavailable": "不可用",
+        "Connected": "已连接",
+        "Disconnected": "未连接",
+        "Exposure": "风险敞口",
+        "Performance": "表现",
+        "AI Agent": "AI 策略",
+        "AI Portfolio": "AI 组合",
+        "Open positions": "打开仓位",
+        "Gross notional": "总名义敞口",
+        "Total P&L": "总盈亏",
+        "Closed win rate": "已平仓胜率",
+        "Paper Trade P&L": "AI 策略模拟盈亏",
+        "AI Portfolio P&L": "AI 组合盈亏",
+        "Paper Win Rate": "模拟交易胜率",
+        "Resolved Model Accuracy": "已验证模型准确率",
+        "Open Paper Positions": "打开的策略模拟仓位",
+        "Open Portfolio Positions": "打开的组合模拟仓位",
+        "Total Trades": "交易总数",
+        "Open Positions": "打开仓位",
+        "Closed Trades": "已平仓交易",
+        "Win Rate": "胜率",
+        "Realized P&L": "已实现盈亏",
+        "Unrealized P&L": "未实现盈亏",
+        "learning": "积累样本中",
+        "tracked": "持续跟踪中",
+        "Ensemble": "集成模型",
+        "Technical": "技术面",
+        "Risk": "风险",
+        "Model": "模型",
+        "Strategy": "策略",
+        "Up probability": "上涨概率",
+        "MA gap": "均线差距",
+        "Volatility": "波动率",
+        "Market": "行情",
+        "Interval": "K 线周期",
+        "News": "新闻",
+        "Trading": "交易",
+        "active": "正常运行",
+        "hour": "小时 K 线",
+        "minute": "分钟 K 线",
+        "daily": "日 K 线",
+        "Earnings": "财报",
+        "FOMC / Rates": "FOMC / 利率",
+        "CPI / Inflation": "CPI / 通胀",
+        "News Sentiment": "新闻情绪",
+        "Regulatory / Legal": "监管 / 法律",
+        "not connected": "未连接",
+        "watchlist": "重点关注",
+        "medium": "中等",
+        "high": "高",
+        "normal": "正常",
+        "high for financials": "金融股风险较高",
+        "keyword monitored": "关键词监控中",
+    }
+
+    empty_messages_zh = {
+        "No current evolution predictions yet.": "暂无当前进化模型预测。",
+        "No prediction memory yet.": "暂无预测记录。",
+        "No AI opportunity ranking yet.": "暂无 AI 机会排名。",
+        "No proposed AI portfolio yet.": "暂无 AI 组合方案。",
+        "No AI portfolio paper trades yet.": "暂无 AI 组合模拟交易。",
+        "No index data loaded yet.": "暂未加载指数数据。",
+        "Not enough data to train models.": "数据不足，暂时无法训练模型。",
+        "No ensemble output yet.": "暂无集成模型输出。",
+        "No simulated AI trades yet.": "暂无 AI 模拟交易。",
+        "No linked account data loaded yet.": "暂未加载已连接账户。",
+        "No account summary loaded yet.": "暂未加载账户摘要。",
+        "No positions loaded yet.": "暂未加载持仓。",
+        "No recent orders loaded yet.": "暂未加载最近订单。",
+        "No simulated portfolio exposure yet.": "暂无模拟组合敞口。",
+        "No open simulated positions.": "当前没有开放的模拟持仓。",
+    }
+
+    def localize_cell_zh(value):
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if text in empty_messages_zh:
+            return empty_messages_zh[text]
+        if text in cell_labels_zh:
+            return cell_labels_zh[text]
+        translated = zh_agent(text)
+        translated = zh_action(translated)
+        translated = zh_reason(translated)
+        translated = zh_risk_note(translated)
+        translated = zh_profile(translated)
+        translated = zh_portfolio_name(translated)
+        return zh_dynamic_message(zh_market_source(translated))
+
+    def localized_frame(frame: pd.DataFrame) -> pd.DataFrame:
+        if input.language() != "zh" or not isinstance(frame, pd.DataFrame):
+            return frame
+        localized = frame.copy()
+        for column in localized.select_dtypes(include=["object", "string"]).columns:
+            if str(column).lower() not in {"title", "link", "url"}:
+                localized[column] = localized[column].map(localize_cell_zh)
+        return localized.rename(columns={column: column_labels_zh.get(str(column), str(column)) for column in localized.columns})
+
+    raw_data_grid = render.DataGrid
+
+    def localized_data_grid(frame: pd.DataFrame, **kwargs):
+        return raw_data_grid(localized_frame(frame), **kwargs)
+
     current_draft = reactive.Value(None)
     order_message = reactive.Value("")
     order_log_tick = reactive.Value(0)
@@ -1869,6 +2341,55 @@ def server(input: Inputs, output: Outputs, session: Session):
     def home_news_center_link():
         label = "查看全部新闻" if input.language() == "zh" else "View all news"
         return ui.input_action_link("open_news_center", label, class_="rail-link")
+
+    @reactive.Effect
+    def _localize_shared_choices():
+        zh = input.language() == "zh"
+        universe_selected = str(input.market_universe() or "broad")
+        interval_selected = str(input.interval() or "hour")
+        trade_action_selected = str(input.trade_action() or "BUY")
+        order_type_selected = str(input.order_type() or "LIMIT")
+        ui.update_select(
+            "market_universe",
+            choices=MARKET_UNIVERSE_CHOICES_ZH if zh else MARKET_UNIVERSE_CHOICES,
+            selected=universe_selected,
+        )
+        ui.update_select(
+            "interval",
+            choices=(
+                {"hour": "小时 K 线", "minute": "分钟 K 线", "daily": "日 K 线"}
+                if zh
+                else {"hour": "Hourly", "minute": "Minute", "daily": "Daily"}
+            ),
+            selected=interval_selected,
+        )
+        ui.update_selectize(
+            "symbol",
+            options={"placeholder": "搜索股票代码或公司" if zh else "Type ticker or company name"},
+        )
+        ui.update_selectize(
+            "custom_symbols",
+            options={"placeholder": "搜索股票代码或公司，输入后按回车" if zh else "Type ticker/company, then press Enter"},
+        )
+        ui.update_select(
+            "trade_action",
+            choices={"BUY": "买入", "SELL": "卖出"} if zh else {"BUY": "Buy", "SELL": "Sell"},
+            selected=trade_action_selected,
+        )
+        ui.update_select(
+            "order_type",
+            choices={"MARKET": "市价单", "LIMIT": "限价单"} if zh else {"MARKET": "Market", "LIMIT": "Limit"},
+            selected=order_type_selected,
+        )
+
+    @reactive.Effect
+    @reactive.event(input.language)
+    def _reset_language_specific_gpt_copy():
+        gpt_market_message.set(
+            "刷新市场信息后，可运行 GPT 市场分析。"
+            if input.language() == "zh"
+            else "Run GPT analysis after refreshing market intelligence."
+        )
 
     @reactive.Effect
     def _localize_portfolio_builder_choices():
@@ -2153,17 +2674,24 @@ def server(input: Inputs, output: Outputs, session: Session):
         rejected = rejected_custom_symbols()
         primary = symbol()
         universe = watchlist_symbols()
+        zh = input.language() == "zh"
         items = [
-            ui.span(f"Primary: {primary}", class_="ok"),
-            ui.span(f"Scan universe: {len(universe)} symbols", class_="ok"),
+            ui.span(f"主图股票：{primary}" if zh else f"Primary: {primary}", class_="ok"),
+            ui.span(f"扫描范围：{len(universe)} 只股票" if zh else f"Scan universe: {len(universe)} symbols", class_="ok"),
         ]
         primary_error = primary_symbol_error()
         if primary_error:
-            items.append(ui.span(f"Primary fallback: {primary_error}", class_="warn"))
+            error_text = str(primary_error)
+            if zh:
+                error_text = error_text.replace("free-text company names are not accepted as tickers:", "不能把公司全名直接当作股票代码：")
+                error_text = error_text.replace("invalid symbol input:", "股票代码输入无效：")
+                error_text = error_text.replace("rejected invalid symbol:", "已拒绝无效股票代码：")
+                error_text = "输入为空" if error_text == "empty" else error_text
+            items.append(ui.span(f"主图备用状态：{error_text}" if zh else f"Primary fallback: {error_text}", class_="warn"))
         if rejected:
-            items.append(ui.span("Rejected: " + ", ".join(rejected[:5]), class_="warn"))
+            items.append(ui.span(("已拒绝：" if zh else "Rejected: ") + ", ".join(rejected[:5]), class_="warn"))
         else:
-            items.append(ui.span("Symbol validation clean", class_="ok"))
+            items.append(ui.span("股票代码验证通过" if zh else "Symbol validation clean", class_="ok"))
         return ui.div(*items, class_="symbol-guard")
 
     @reactive.Calc
@@ -2368,12 +2896,17 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     @render_plotly
     def price_chart_admin():
-        return technical_price_figure(feature_data(), "No market data available for the technical chart.")
+        message = "技术图表暂无可用行情。" if input.language() == "zh" else "No market data available for the technical chart."
+        return technical_price_figure(feature_data(), message)
 
     @render.text
     def data_source():
         market = market_data()
         _, _, _, news_source, _ = news_data()
+        if input.language() == "zh":
+            interval_labels = {"hour": "小时 K 线", "minute": "分钟 K 线", "daily": "日 K 线"}
+            interval = interval_labels.get(str(market.interval), str(market.interval))
+            return f"价格来源：{zh_market_source(market.source)}。周期：{interval}。新闻来源：{zh_market_source(news_source)}。"
         return f"Price source: {market.source}. Interval: {market.interval}. News source: {news_source}."
 
     def indicator_explanation(name: str, interpretation: str, zh: bool) -> str:
@@ -2523,7 +3056,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             ui.div(
                 ui.div(str(row.indicator), class_="k"),
                 ui.div(str(row.value), class_="v"),
-                ui.div(str(row.interpretation), class_="n"),
+                ui.div(localize_cell_zh(str(row.interpretation)) if zh else str(row.interpretation), class_="n"),
                 ui.div(indicator_explanation(str(row.indicator), str(row.interpretation), zh), class_="explain"),
                 class_="signal-card",
             )
@@ -2541,9 +3074,9 @@ def server(input: Inputs, output: Outputs, session: Session):
             return ui.div("暂无技术评分。" if zh else "No technical score available yet.", class_="muted")
         cards = [
             ui.div(
-                ui.div(str(row.component), class_="k"),
-                ui.div(str(row.bias), class_="v"),
-                ui.div(f"Score {row.score}", class_="n"),
+                ui.div(localize_cell_zh(str(row.component)) if zh else str(row.component), class_="k"),
+                ui.div(localize_cell_zh(str(row.bias)) if zh else str(row.bias), class_="v"),
+                ui.div(f"评分 {row.score}" if zh else f"Score {row.score}", class_="n"),
                 ui.div(bias_explanation(str(row.component), str(row.bias), zh), class_="explain"),
                 class_="signal-card",
             )
@@ -2553,26 +3086,32 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     @render.data_frame
     def technical_indicator_table_admin():
-        return render.DataGrid(latest_indicator_snapshot(feature_data()), filters=True, height="420px")
+        return localized_data_grid(latest_indicator_snapshot(feature_data()), filters=True, height="420px")
 
     @render.data_frame
     def technical_score_table_admin():
-        return render.DataGrid(technical_score_snapshot(feature_data()), filters=True, height="360px")
+        return localized_data_grid(technical_score_snapshot(feature_data()), filters=True, height="360px")
 
     @render.text
     def keyword_summary():
         _, score, keywords, source, _ = news_data()
         direction = "bullish" if score > 0.15 else "bearish" if score < -0.15 else "neutral"
+        if input.language() == "zh":
+            direction_zh = {"bullish": "偏多", "bearish": "偏空", "neutral": "中性"}[direction]
+            keyword_text = keywords or "暂无明显高频关键词"
+            return f"新闻来源：{zh_market_source(source)}。综合情绪：{direction_zh}（{score:.3f}）。热门关键词：{keyword_text}。"
         return f"News source: {source}. Aggregate sentiment is {direction} ({score:.3f}). Top keywords: {keywords}."
 
     @render.data_frame
     def news_table():
         news_df, _, _, _, _ = news_data()
-        return render.DataGrid(news_df, filters=True, height="430px")
+        return localized_data_grid(news_df, filters=True, height="430px")
 
     @render.text
     def watchlist_note():
         _, note = watchlist_news_data()
+        if input.language() == "zh":
+            return f"监控范围：{', '.join(watchlist_symbols())}。{zh_dynamic_message(note)}"
         return f"Monitoring: {', '.join(watchlist_symbols())}. {note}"
 
     @render.ui
@@ -2639,7 +3178,15 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     @render.text
     def evolution_status():
-        return evolution_message.get()
+        message = evolution_message.get()
+        if input.language() != "zh":
+            return message
+        if message == "AI evolution engine is ready. Run a cycle to update model weights.":
+            return "AI 进化引擎已就绪。运行一次进化周期即可更新模型权重。"
+        match = re.search(r"Evolution cycle complete for ([A-Z0-9.]+): (\d+) new/current model predictions, (\d+) resolved, (\d+) pending", message)
+        if match:
+            return f"{match.group(1)} 的进化周期已完成：{match.group(2)} 条新增或当前模型预测，{match.group(3)} 条已验证，{match.group(4)} 条等待验证。"
+        return zh_dynamic_message(message)
 
     @render.data_frame
     def evolution_decision_table():
@@ -2647,29 +3194,29 @@ def server(input: Inputs, output: Outputs, session: Session):
         if frame.empty:
             predictions = read_predictions()
             frame = evolved_ensemble_decision(predictions[predictions["symbol"] == symbol()] if not predictions.empty else predictions, read_registry())
-        return render.DataGrid(frame, height="240px")
+        return localized_data_grid(frame, height="240px")
 
     @render.data_frame
     def evolution_registry_table():
         frame = evolution_registry_frame.get()
-        return render.DataGrid(frame, filters=True, height="360px")
+        return localized_data_grid(frame, filters=True, height="360px")
 
     @render.data_frame
     def evolution_current_prediction_table():
         frame = evolution_current_frame.get()
         if frame.empty:
-            return render.DataGrid(pd.DataFrame({"message": ["No current evolution predictions yet."]}), height="320px")
+            return localized_data_grid(pd.DataFrame({"message": ["No current evolution predictions yet."]}), height="320px")
         cols = ["model_name", "prediction", "action", "confidence", "entry_price", "horizon_bars", "rationale", "news_score", "ensemble_probability"]
-        return render.DataGrid(frame[[col for col in cols if col in frame.columns]], filters=True, height="360px")
+        return localized_data_grid(frame[[col for col in cols if col in frame.columns]], filters=True, height="360px")
 
     @render.data_frame
     def evolution_memory_table():
         predictions = read_predictions()
         if predictions.empty:
-            return render.DataGrid(pd.DataFrame({"message": ["No prediction memory yet."]}), height="420px")
+            return localized_data_grid(pd.DataFrame({"message": ["No prediction memory yet."]}), height="420px")
         frame = predictions[predictions["symbol"] == symbol()].tail(200)
         cols = ["created_at", "model_name", "prediction", "action", "confidence", "entry_price", "status", "exit_price", "realized_return", "correct", "rationale"]
-        return render.DataGrid(frame[[col for col in cols if col in frame.columns]], filters=True, height="520px")
+        return localized_data_grid(frame[[col for col in cols if col in frame.columns]], filters=True, height="520px")
 
     def collect_agent_rows_for_symbols(
         symbols: list[str],
@@ -2913,7 +3460,10 @@ def server(input: Inputs, output: Outputs, session: Session):
                 feed_state = snapshot.state() if snapshot else "STALE"
                 age = snapshot.age_seconds() if snapshot else None
                 state_text = ("实时" if feed_state == "LIVE" else "过期") if zh else feed_state
-                age_text = f"{age:.1f}s" if age is not None else "--"
+                age_text = (f"{age:.1f} 秒" if zh else f"{age:.1f}s") if age is not None else "--"
+                source_text = snapshot.source if snapshot else market.source
+                if zh:
+                    source_text = zh_market_source(source_text)
                 cards.append(
                     ui.div(
                         ui.div(ticker, class_="sym"),
@@ -2921,7 +3471,7 @@ def server(input: Inputs, output: Outputs, session: Session):
                         ui.div(f"{change:+.2%}", class_=f"chg {change_class}"),
                         ui.div(
                             ui.span(state_text, class_=f"feed-badge {feed_state.lower()}"),
-                            ui.span(f"{age_text} · {snapshot.source if snapshot else market.source}", class_="news-meta"),
+                            ui.span(f"{age_text} · {source_text}", class_="news-meta"),
                             style="display:flex; align-items:center; gap:7px; margin-top:6px;",
                         ),
                         class_="price-tile",
@@ -3017,7 +3567,14 @@ def server(input: Inputs, output: Outputs, session: Session):
                     ui.div(
                         ui.div(
                             ui.div(str(getattr(row, "symbol", "")), class_="symbol"),
-                            ui.div(str(getattr(row, "agent", "AI strategy")), class_="agent"),
+                            ui.div(
+                                zh_agent(str(getattr(row, "agent", "AI strategy")))
+                                if zh and str(getattr(row, "agent", "AI strategy")) != "AI strategy"
+                                else "AI 策略"
+                                if zh
+                                else str(getattr(row, "agent", "AI strategy")),
+                                class_="agent",
+                            ),
                         ),
                         ui.span(zh_action(action) if zh else action, class_=badge_class),
                         class_="head",
@@ -3087,13 +3644,17 @@ def server(input: Inputs, output: Outputs, session: Session):
             ui.div(symbol(), class_="big-symbol"),
             ui.div(f"${last:,.2f}", class_="big-price"),
             ui.div(f"{change:+.2%}", class_=f"chg {change_class}"),
-            ui.div(("数据源：" if zh else "Source: ") + result.source, class_="data-source"),
+            ui.div(("数据源：" if zh else "Source: ") + (zh_market_source(result.source) if zh else result.source), class_="data-source"),
         )
 
     @render.ui
     def home_market_summary_chart():
         refresh_tick.get()
-        return tradingview_iframe(tradingview_exchange_symbol(symbol()), height=510)
+        return tradingview_iframe(
+            tradingview_exchange_symbol(symbol()),
+            height=510,
+            locale="zh_CN" if input.language() == "zh" else "en",
+        )
 
     @render.ui
     def home_watchlist_rail():
@@ -3180,17 +3741,24 @@ def server(input: Inputs, output: Outputs, session: Session):
         frame = notable_data_frame()
         if frame.empty or "message" in frame.columns:
             return ui.div("运行 AI 扫描后将在这里显示重要数据。" if input.language() == "zh" else "Run AI scan to populate notable data.", class_="muted")
+        zh = input.language() == "zh"
         cards = []
         for row in frame.head(6).itertuples():
+            alert_level = str(getattr(row, "alert_level", "Normal"))
+            evolved_decision = str(getattr(row, "evolved_decision", ""))
             cards.append(
                 ui.div(
                     ui.div(str(getattr(row, "symbol", "")), class_="k"),
-                    ui.div(str(getattr(row, "alert_level", "Normal")), class_="v"),
+                    ui.div(zh_alert_level(alert_level) if zh else alert_level, class_="v"),
                     ui.div(
-                        f"Bias {getattr(row, 'net_agent_bias', 0)} | confidence {getattr(row, 'avg_confidence', 0)} | news {getattr(row, 'news_score', 0)}",
+                        (
+                            f"偏向 {getattr(row, 'net_agent_bias', 0)} | 置信度 {getattr(row, 'avg_confidence', 0)} | 新闻分数 {getattr(row, 'news_score', 0)}"
+                            if zh
+                            else f"Bias {getattr(row, 'net_agent_bias', 0)} | confidence {getattr(row, 'avg_confidence', 0)} | news {getattr(row, 'news_score', 0)}"
+                        ),
                         class_="n",
                     ),
-                    ui.div(str(getattr(row, "evolved_decision", "")), class_="news-meta"),
+                    ui.div(zh_action(evolved_decision) if zh else evolved_decision, class_="news-meta"),
                     class_="signal-card",
                 )
             )
@@ -3199,18 +3767,26 @@ def server(input: Inputs, output: Outputs, session: Session):
     @render.data_frame
     def alerts_indicator_table():
         if not on_main_nav("Alerts"):
-            return render.DataGrid(pd.DataFrame())
-        return render.DataGrid(notable_data_frame(), filters=True, height="320px")
+            return localized_data_grid(pd.DataFrame())
+        return localized_data_grid(notable_data_frame(), filters=True, height="320px")
 
     @render.ui
     def home_tradingview_widget():
-        return tradingview_iframe(tradingview_exchange_symbol(symbol()), height=500)
+        return tradingview_iframe(
+            tradingview_exchange_symbol(symbol()),
+            height=500,
+            locale="zh_CN" if input.language() == "zh" else "en",
+        )
 
     @render.ui
     def tradingview_full_widget():
         if not on_main_nav("TradingView Charts"):
             return ui.div()
-        return tradingview_iframe(tradingview_exchange_symbol(input.tradingview_symbol()), height=720)
+        return tradingview_iframe(
+            tradingview_exchange_symbol(input.tradingview_symbol()),
+            height=720,
+            locale="zh_CN" if input.language() == "zh" else "en",
+        )
 
     @render.text
     def home_market_judgment():
@@ -3524,7 +4100,7 @@ def server(input: Inputs, output: Outputs, session: Session):
                     ui.div("等待实时行情" if zh else "Waiting for live quotes", class_="v"),
                     class_="status-pill",
                 ),
-                ui.div(str(feed.get("message") or ""), class_="portfolio-view"),
+                ui.div(zh_dynamic_message(feed.get("message")) if zh else str(feed.get("message") or ""), class_="portfolio-view"),
             )
         rows = []
         for symbol_name, snapshot in list(snapshots.items())[:12]:
@@ -3536,7 +4112,7 @@ def server(input: Inputs, output: Outputs, session: Session):
                 ui.div(
                     ui.strong(symbol_name),
                     ui.span(money_value(item["price"])),
-                    ui.span(str(item["source"]), class_="news-meta"),
+                    ui.span(zh_market_source(item["source"]) if zh else str(item["source"]), class_="news-meta"),
                     ui.div(
                         ui.div(("交易所：" if zh else "Exchange: ") + str(item["exchange_time"])),
                         ui.div(("服务器：" if zh else "Received: ") + str(item["received_at"])),
@@ -3563,7 +4139,7 @@ def server(input: Inputs, output: Outputs, session: Session):
                 else "P&L is recalculated on each fresh market event. If data becomes stale, valuation freezes until a fresh quote arrives.",
                 class_="control-help",
             ),
-            ui.div(str(feed.get("message") or ""), class_="news-meta"),
+            ui.div(zh_dynamic_message(feed.get("message")) if zh else str(feed.get("message") or ""), class_="news-meta"),
         )
 
     def money_value(value) -> str:
@@ -3743,13 +4319,14 @@ def server(input: Inputs, output: Outputs, session: Session):
     def ai_margin_status():
         if not on_portfolio_subpage("Build & Live"):
             return ui.div()
+        zh = input.language() == "zh"
         margin_tick.get()
         trades = user_visible_ai_trades(mark_portfolio_to_market(read_portfolio_trades(), portfolio_live_prices(read_portfolio_trades())))
         if trades.empty or "portfolio" not in trades.columns:
-            return ui.div("Margin ledger will start with the next Full AI build.", class_="portfolio-view")
+            return ui.div("保证金账本将在下一次完整 AI 构建时开始记录。" if zh else "Margin ledger will start with the next Full AI build.", class_="portfolio-view")
         names = trades.loc[trades["status"].eq("OPEN"), "portfolio"].dropna().astype(str).unique().tolist()
         if not names:
-            return ui.div("No open AI paper exposure is using margin.", class_="portfolio-view")
+            return ui.div("当前没有使用保证金的 AI 模拟持仓。" if zh else "No open AI paper exposure is using margin.", class_="portfolio-view")
         snapshots = [
             margin_snapshot(trades, ensure_margin_account(name, ai_margin_config()), ai_margin_config(), name, "portfolio")
             for name in names
@@ -3761,17 +4338,19 @@ def server(input: Inputs, output: Outputs, session: Session):
         calls = sum(1 for item in snapshots if item["margin_call"])
         return ui.div(
             ui.div(
-                ui.div(ui.div("Combined equity", class_="k"), ui.div(money_value(total_equity), class_="v"), class_="status-pill"),
-                ui.div(ui.div("Gross exposure", class_="k"), ui.div(money_value(total_gross), class_="v"), class_="status-pill"),
-                ui.div(ui.div("Margin excess", class_="k"), ui.div(money_value(total_excess), class_="v neg" if total_excess < 0 else "v"), class_="status-pill"),
-                ui.div(ui.div("Interest + borrow", class_="k"), ui.div(money_value(total_costs), class_="v"), class_="status-pill"),
+                ui.div(ui.div("组合账户权益" if zh else "Combined equity", class_="k"), ui.div(money_value(total_equity), class_="v"), class_="status-pill"),
+                ui.div(ui.div("总敞口" if zh else "Gross exposure", class_="k"), ui.div(money_value(total_gross), class_="v"), class_="status-pill"),
+                ui.div(ui.div("剩余保证金" if zh else "Margin excess", class_="k"), ui.div(money_value(total_excess), class_="v neg" if total_excess < 0 else "v"), class_="status-pill"),
+                ui.div(ui.div("利息与借券费" if zh else "Interest + borrow", class_="k"), ui.div(money_value(total_costs), class_="v"), class_="status-pill"),
                 class_="status-row",
             ),
             ui.div(
-                f"Margin calls: {calls}. Financing accrues daily on a 360-day basis; short borrow rates and portfolio-margin requirements are paper estimates, not a live Schwab locate quote.",
+                f"保证金追缴：{calls} 个。融资费用按 360 天基准每日累计；做空借券费率和组合保证金要求均为模拟估算，不是 Schwab 实时 locate 报价。"
+                if zh
+                else f"Margin calls: {calls}. Financing accrues daily on a 360-day basis; short borrow rates and portfolio-margin requirements are paper estimates, not a live Schwab locate quote.",
                 class_="control-help",
             ),
-            ui.div(margin_message.get(), class_="portfolio-view"),
+            ui.div(zh_dynamic_message(margin_message.get()) if zh else margin_message.get(), class_="portfolio-view"),
         )
 
     @render.ui
@@ -3834,12 +4413,13 @@ def server(input: Inputs, output: Outputs, session: Session):
     def ai_portfolio_pnl_chart():
         if not on_portfolio_subpage("Build & Live"):
             return ui.div()
+        zh = input.language() == "zh"
         trades = user_visible_ai_trades(ai_portfolio_trades_marked())
         if trades.empty or "portfolio" not in trades.columns:
-            return ui.div("Click Build AI portfolios to start a new P&L tracking run.", class_="empty-state")
+            return ui.div("点击“构建 AI 组合”开始新的盈亏跟踪。" if zh else "Click Build AI portfolios to start a new P&L tracking run.", class_="empty-state")
         open_trades = trades[trades["status"].eq("OPEN")].copy() if "status" in trades.columns else trades
         if open_trades.empty:
-            return ui.div("No open AI paper positions to track.", class_="empty-state")
+            return ui.div("当前没有可跟踪的 AI 模拟持仓。" if zh else "No open AI paper positions to track.", class_="empty-state")
         histories = {}
         all_values = []
         for portfolio_name in open_trades["portfolio"].dropna().astype(str).unique():
@@ -3884,7 +4464,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             legend.append(
                 ui.div(
                     ui.span("", style=f"background:{color}; width:10px; height:10px; border-radius:999px; display:inline-block;"),
-                    ui.span(name.replace("AI ", "")),
+                    ui.span(zh_portfolio_name(name) if zh else name.replace("AI ", "")),
                     ui.strong(money_value(latest)),
                     class_="watch-row",
                 )
@@ -3899,8 +4479,8 @@ def server(input: Inputs, output: Outputs, session: Session):
         )
         return ui.div(
             ui.div(
-                ui.span("Live paper P&L since latest Build click"),
-                ui.span(f"LIVE {datetime.now().strftime('%H:%M:%S')}", class_="live-heartbeat"),
+                ui.span("最近一次构建后的实时模拟盈亏" if zh else "Live paper P&L since latest Build click"),
+                ui.span(f"实时 {datetime.now().strftime('%H:%M:%S')}" if zh else f"LIVE {datetime.now().strftime('%H:%M:%S')}", class_="live-heartbeat"),
                 class_="spark-head",
             ),
             ui.HTML(svg),
@@ -4060,13 +4640,25 @@ def server(input: Inputs, output: Outputs, session: Session):
             elif message.startswith("Manual paper account was reset"):
                 message = "模拟账户已重置，资金、费用、持仓和盈亏均从零重新开始。"
             elif message.startswith("Opened "):
-                message = "模拟仓位已建立。" + message
+                match = re.search(r"Opened (LONG|SHORT) paper position: (\d+) ([A-Z0-9.]+) @ \$([\d.]+)\.(.*)", message)
+                if match:
+                    message = f"已建立{zh_action(match.group(1))}模拟仓位：{match.group(2)} 股 {match.group(3)}，成交价 ${match.group(4)}。{zh_dynamic_message(match.group(5).strip())}"
+                else:
+                    message = "模拟仓位已建立。"
             elif message.startswith("Closed "):
-                message = "模拟仓位已平仓。" + message
+                match = re.search(r"Closed (\d+) ([A-Z0-9.]+) (LONG|SHORT) shares\. Realized P&L: \$([-\d.]+)\.", message)
+                if match:
+                    message = f"已平仓 {match.group(1)} 股 {match.group(2)} {zh_action(match.group(3))}仓位，已实现盈亏 ${match.group(4)}。"
+                else:
+                    message = "模拟仓位已平仓。"
+            elif message.startswith("No open "):
+                message = "没有找到可平仓的对应模拟仓位。"
             elif message.startswith("No shares closed"):
                 message = "没有可供平仓的对应持仓。"
             elif message.startswith("Paper order blocked"):
-                message = "模拟订单被风险规则阻止：" + message.split(":", 1)[-1].strip()
+                detail = message.split(":", 1)[-1].strip()
+                detail = detail.replace("No fresh live quote arrived within 3 seconds; the paper market order was not filled.", "3 秒内没有收到新的实时行情，因此模拟市价单未成交。")
+                message = "模拟订单被风险规则阻止：" + detail
             elif message.startswith("Paper order failed"):
                 message = "模拟订单失败：" + message.split(":", 1)[-1].strip()
         return ui.div(message, class_="portfolio-view")
@@ -4135,11 +4727,12 @@ def server(input: Inputs, output: Outputs, session: Session):
         for row in open_trades.tail(12).itertuples(index=False):
             side = str(row.side)
             zh = input.language() == "zh"
+            shown_side = zh_action(side) if zh else side
             cards.append(
                 ui.div(
                     ui.div(
                         ui.div(str(row.symbol), class_="symbol"),
-                        ui.div(side, class_="badge short" if side == "SHORT" else "badge"),
+                        ui.div(shown_side, class_="badge short" if side == "SHORT" else "badge"),
                         class_="head",
                     ),
                     ui.div(
@@ -4149,7 +4742,7 @@ def server(input: Inputs, output: Outputs, session: Session):
                         ui.div(ui.div("未实现盈亏" if zh else "Unrealized", class_="k"), ui.div(money_value(row.unrealized_pnl), class_="v"), class_="portfolio-stat"),
                         class_="portfolio-stat-grid",
                     ),
-                    ui.div(str(getattr(row, "note", "")), class_="portfolio-view"),
+                    ui.div(zh_dynamic_message(getattr(row, "note", "")) if zh else str(getattr(row, "note", "")), class_="portfolio-view"),
                     class_="plan-card",
                 )
             )
@@ -4172,14 +4765,16 @@ def server(input: Inputs, output: Outputs, session: Session):
             created = str(getattr(row, "created_at", ""))
             side = str(getattr(row, "side", ""))
             status = str(getattr(row, "status", ""))
+            shown_side = zh_action(side) if zh else side
+            shown_status = localize_cell_zh(status) if zh else status
             pnl = float(getattr(row, "realized_pnl", 0.0) or 0.0) if status == "CLOSED" else float(getattr(row, "unrealized_pnl", 0.0) or 0.0)
             rows.append(
                 ui.div(
                     ui.div(
-                        ui.div(f"{getattr(row, 'symbol', '')} · {side}", class_="primary"),
+                        ui.div(f"{getattr(row, 'symbol', '')} · {shown_side}", class_="primary"),
                         ui.div(created, class_="secondary"),
                     ),
-                    ui.div(ui.div("状态" if zh else "Status", class_="k"), ui.div(status, class_="v"), class_="field"),
+                    ui.div(ui.div("状态" if zh else "Status", class_="k"), ui.div(shown_status, class_="v"), class_="field"),
                     ui.div(ui.div("数量" if zh else "Qty", class_="k"), ui.div(str(getattr(row, "quantity", "")), class_="v"), class_="field"),
                     ui.div(ui.div("建仓价" if zh else "Entry", class_="k"), ui.div(money_value(getattr(row, "entry_price", 0.0)), class_="v"), class_="field"),
                     ui.div(ui.div("盈亏" if zh else "P&L", class_="k"), ui.div(money_value(pnl), class_="v"), class_="field"),
@@ -4192,15 +4787,15 @@ def server(input: Inputs, output: Outputs, session: Session):
     def portfolio_opportunity_table():
         frame = portfolio_opportunities_frame.get()
         if frame.empty:
-            return render.DataGrid(pd.DataFrame({"message": ["No AI opportunity ranking yet."]}), height="420px")
-        return render.DataGrid(frame, filters=True, height="460px")
+            return localized_data_grid(pd.DataFrame({"message": ["No AI opportunity ranking yet."]}), height="420px")
+        return localized_data_grid(frame, filters=True, height="460px")
 
     @render.data_frame
     def portfolio_plan_table():
         frame = portfolio_plan_frame.get()
         if frame.empty:
-            return render.DataGrid(pd.DataFrame({"message": ["No proposed AI portfolio yet."]}), height="360px")
-        return render.DataGrid(frame, filters=True, height="360px")
+            return localized_data_grid(pd.DataFrame({"message": ["No proposed AI portfolio yet."]}), height="360px")
+        return localized_data_grid(frame, filters=True, height="360px")
 
     @reactive.Calc
     def ai_portfolio_trades_marked():
@@ -4211,40 +4806,44 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     @render.data_frame
     def ai_portfolio_summary_table():
-        return render.DataGrid(summarize_portfolio(ai_portfolio_trades_marked()), height="240px")
+        return localized_data_grid(summarize_portfolio(ai_portfolio_trades_marked()), height="240px")
 
     @render.data_frame
     def simulated_portfolio_summary_table():
         frame = build_named_portfolio_summaries(user_visible_ai_trades(ai_portfolio_trades_marked()), portfolio_opportunities_frame.get())
-        return render.DataGrid(frame, filters=True, height="420px")
+        return localized_data_grid(frame, filters=True, height="420px")
 
     @render.data_frame
     def ai_portfolio_trade_table():
         trades = ai_portfolio_trades_marked()
         if trades.empty:
-            return render.DataGrid(pd.DataFrame({"message": ["No AI portfolio paper trades yet."]}), height="420px")
-        return render.DataGrid(trades.tail(100), filters=True, height="480px")
+            return localized_data_grid(pd.DataFrame({"message": ["No AI portfolio paper trades yet."]}), height="420px")
+        return localized_data_grid(trades.tail(100), filters=True, height="480px")
 
     def validation_portfolio_trades_snapshot():
         portfolio_trade_tick.get()
         return read_portfolio_trades()
 
     def validation_trade_rows(frame: pd.DataFrame, title_col: str | None = None, limit: int = 8):
+        zh = input.language() == "zh"
         if frame.empty:
-            return ui.div("No validation records yet.", class_="empty-state")
+            return ui.div("暂无验证记录。" if zh else "No validation records yet.", class_="empty-state")
         if "message" in frame.columns:
-            return ui.div(str(frame["message"].iloc[0]), class_="empty-state")
+            message = str(frame["message"].iloc[0])
+            return ui.div(zh_dynamic_message(message) if zh else message, class_="empty-state")
         cards = []
         for idx, row in enumerate(frame.head(limit).to_dict("records")):
             title = str(row.get(title_col, "")) if title_col and title_col in row else str(row.get("metric", row.get("area", f"Record {idx + 1}")))
+            if zh:
+                title = str(localize_cell_zh(title if not title.startswith("Record ") else f"记录 {idx + 1}"))
             fields = []
             for key, value in row.items():
                 if key == title_col or key == "message":
                     continue
                 fields.append(
                     ui.div(
-                        ui.div(str(key).replace("_", " "), class_="k"),
-                        ui.div(str(value), class_="v"),
+                        ui.div(column_labels_zh.get(str(key), str(key).replace("_", " ")) if zh else str(key).replace("_", " "), class_="k"),
+                        ui.div(str(localize_cell_zh(value)) if zh else str(value), class_="v"),
                         class_="field",
                     )
                 )
@@ -4263,13 +4862,14 @@ def server(input: Inputs, output: Outputs, session: Session):
             return ui.div()
         paper_tick.get()
         frame = validation_kpis(read_trades(), validation_portfolio_trades_snapshot(), read_predictions())
+        zh = input.language() == "zh"
         cards = []
         for row in frame.itertuples(index=False):
             cards.append(
                 ui.div(
-                    ui.div(str(row.metric), class_="metric"),
+                    ui.div(str(localize_cell_zh(row.metric)) if zh else str(row.metric), class_="metric"),
                     ui.div(str(row.value), class_="value"),
-                    ui.div(str(row.note), class_="note"),
+                    ui.div(zh_dynamic_message(row.note) if zh else str(row.note), class_="note"),
                     class_="validation-kpi-card",
                 )
             )
@@ -4280,11 +4880,12 @@ def server(input: Inputs, output: Outputs, session: Session):
         if not on_portfolio_subpage("Validation"):
             return ui.div()
         paper_tick.get()
+        zh = input.language() == "zh"
         events = validation_events(read_trades(), validation_portfolio_trades_snapshot())
         if events.empty:
             return ui.div(
-                ui.div(ui.span("Validation history"), ui.strong("$0.00"), class_="chart-head"),
-                ui.div("No validation P&L history yet. Start an AI simulation or manual paper trade to create records.", class_="empty-state"),
+                ui.div(ui.span("验证历史" if zh else "Validation history"), ui.strong("$0.00"), class_="chart-head"),
+                ui.div("暂无验证盈亏历史。启动 AI 模拟或用户自主模拟交易后，系统会在这里记录。" if zh else "No validation P&L history yet. Start an AI simulation or manual paper trade to create records.", class_="empty-state"),
                 class_="validation-chart",
             )
         events = events.copy()
@@ -4325,13 +4926,13 @@ def server(input: Inputs, output: Outputs, session: Session):
             legend.append(
                 ui.div(
                     ui.span("", style=f"background:{color}; width:10px; height:10px; border-radius:999px; display:inline-block;"),
-                    ui.span(str(source)),
+                    ui.span(str(localize_cell_zh(source)) if zh else str(source)),
                     ui.strong(money_value(float(group['cumulative_pnl'].iloc[-1]))),
                     class_="watch-row",
                 )
             )
         return ui.div(
-            ui.div(ui.span("Cumulative validation P&L"), ui.strong(money_value(latest)), class_="chart-head"),
+            ui.div(ui.span("累计验证盈亏" if zh else "Cumulative validation P&L"), ui.strong(money_value(latest)), class_="chart-head"),
             ui.HTML(svg),
             ui.div(*legend, class_="pulse-stack"),
             class_="validation-chart",
@@ -4420,55 +5021,64 @@ def server(input: Inputs, output: Outputs, session: Session):
     @render.data_frame
     def market_index_table():
         if not on_main_nav("GPT Market Analysis"):
-            return render.DataGrid(pd.DataFrame())
+            return localized_data_grid(pd.DataFrame())
         frame = market_index_frame()
         if frame.empty:
-            return render.DataGrid(pd.DataFrame({"message": ["No index data loaded yet."]}), height="300px")
-        return render.DataGrid(frame, filters=True, height="340px")
+            return localized_data_grid(pd.DataFrame({"message": ["No index data loaded yet."]}), height="300px")
+        return localized_data_grid(frame, filters=True, height="340px")
 
     @reactive.Effect
     @reactive.event(input.run_gpt_market_analysis)
     def _run_gpt_market_analysis():
         news_frame, _ = watchlist_news_data()
-        gpt_market_message.set(analyze_market_with_gpt(market_index_frame(), notable_data_frame(), news_frame))
+        gpt_market_message.set(
+            analyze_market_with_gpt(
+                market_index_frame(),
+                notable_data_frame(),
+                news_frame,
+                language=str(input.language() or "en"),
+            )
+        )
 
     @render.text
     def gpt_market_analysis_text():
         if not on_main_nav("GPT Market Analysis"):
             return ""
-        return gpt_market_message.get()
+        message = gpt_market_message.get()
+        return zh_dynamic_message(message) if input.language() == "zh" else message
 
     @render.data_frame
     def market_status():
         frame = status_frame(market_data().status)
         frame = pd.concat([frame, pd.DataFrame([schwab_trading_status()])], ignore_index=True)
-        return render.DataGrid(frame, height="300px")
+        return localized_data_grid(frame, height="300px")
 
     @render.data_frame
     def news_status():
         _, _, _, _, status = news_data()
-        return render.DataGrid(status_frame(status), height="430px")
+        return localized_data_grid(status_frame(status), height="430px")
 
     @render.data_frame
     def model_table():
         model_df, _, _ = model_outputs()
         if model_df.empty:
-            return render.DataGrid(pd.DataFrame({"message": ["Not enough data to train models."]}))
-        return render.DataGrid(model_df, filters=True, height="310px")
+            return localized_data_grid(pd.DataFrame({"message": ["Not enough data to train models."]}))
+        return localized_data_grid(model_df, filters=True, height="310px")
 
     @render.data_frame
     def ensemble_table():
         _, _, ensemble_df = model_outputs()
         if ensemble_df.empty:
-            return render.DataGrid(pd.DataFrame({"message": ["No ensemble output yet."]}))
-        return render.DataGrid(ensemble_df, height="150px")
+            return localized_data_grid(pd.DataFrame({"message": ["No ensemble output yet."]}))
+        return localized_data_grid(ensemble_df, height="150px")
 
     @render_plotly
     def backtest_chart():
         _, pred_df, _ = model_outputs()
+        zh = input.language() == "zh"
         if pred_df.empty:
             fig = go.Figure()
-            fig.add_annotation(text="Not enough data to backtest.", showarrow=False)
+            fig.add_annotation(text="数据不足，暂时无法回测。" if zh else "Not enough data to backtest.", showarrow=False)
             return fig
         fig = go.Figure()
         for model_name, group in pred_df.groupby("model"):
@@ -4477,7 +5087,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         fig.add_hline(y=0.5, line_dash="dash", line_color="#a0aec0")
         fig.update_layout(
             height=480,
-            yaxis=dict(title="20-signal rolling accuracy", range=[0, 1]),
+            yaxis=dict(title="最近 20 次信号滚动准确率" if zh else "20-signal rolling accuracy", range=[0, 1]),
             template="plotly_white",
             margin=dict(l=20, r=20, t=28, b=20),
             legend=dict(orientation="h"),
@@ -4486,6 +5096,11 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     @render.text
     def model_note():
+        if input.language() == "zh":
+            return (
+                "当前版本的进化规则不会直接删除模型，而是根据验证准确率和校准损失降低表现较差模型的权重。"
+                "正式版本应按不同市场状态进行滚动向前验证。"
+            )
         return (
             "Evolution rule in this MVP: models are not deleted; they are down-weighted by validation accuracy "
             "and calibration loss. A production version should use walk-forward validation by market regime."
@@ -4494,7 +5109,7 @@ def server(input: Inputs, output: Outputs, session: Session):
     @render.data_frame
     def alerts_table():
         if not on_main_nav("Alerts"):
-            return render.DataGrid(pd.DataFrame())
+            return localized_data_grid(pd.DataFrame())
         _, news_score, _, _, _ = news_data()
         _, prob, _, _ = signal_snapshot()
         config = AlertRuleConfig(
@@ -4504,7 +5119,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             max_risk_volatility=float(input.vol_alert()),
         )
         alerts = evaluate_alerts(symbol(), feature_data(), news_score, prob, config)
-        return render.DataGrid(alerts, filters=True, height="430px")
+        return localized_data_grid(alerts, filters=True, height="430px")
 
     @reactive.Effect
     @reactive.event(input.generate_order)
@@ -4566,47 +5181,79 @@ def server(input: Inputs, output: Outputs, session: Session):
     def order_draft_view():
         if not on_main_nav("Schwab Link"):
             return ui.div()
+        zh = input.language() == "zh"
         draft = current_draft.get()
         if draft is None:
-            return ui.div("No active draft.")
+            return ui.div("当前没有订单草稿。" if zh else "No active draft.")
         payload = draft_to_schwab_payload(draft)
-        checks = ui.tags.ul(*[ui.tags.li(check) for check in draft.risk_checks])
+        def translate_check(check: str) -> str:
+            if not zh:
+                return check
+            text = str(check)
+            replacements = {
+                "Blocked:": "已拦截：",
+                "Caution:": "警告：",
+                "is not in trade whitelist.": "不在允许交易的股票列表中。",
+                "quantity must be greater than zero.": "数量必须大于零。",
+                "quantity exceeds": "数量超过",
+                "estimated value exceeds": "估算订单金额超过",
+                "current risk mode is High.": "当前为高风险模式。",
+                "model confidence is weak.": "模型置信度较弱。",
+                "Live trading disabled. This can only be submitted as paper trade.": "真实交易已禁用，只能提交为模拟交易。",
+                "All configured pre-trade checks passed.": "所有已配置的交易前检查均已通过。",
+            }
+            for source, translated in replacements.items():
+                text = text.replace(source, translated)
+            return text
+        checks = ui.tags.ul(*[ui.tags.li(translate_check(check)) for check in draft.risk_checks])
         return ui.div(
-            ui.h4("Current Draft"),
+            ui.h4("当前订单草稿" if zh else "Current Draft"),
             ui.tags.table(
-                ui.tags.tr(ui.tags.th("Field"), ui.tags.th("Value")),
-                ui.tags.tr(ui.tags.td("Draft ID"), ui.tags.td(draft.draft_id)),
-                ui.tags.tr(ui.tags.td("Mode"), ui.tags.td(draft.mode)),
-                ui.tags.tr(ui.tags.td("Symbol"), ui.tags.td(draft.symbol)),
-                ui.tags.tr(ui.tags.td("Action"), ui.tags.td(draft.action)),
-                ui.tags.tr(ui.tags.td("Quantity"), ui.tags.td(str(draft.quantity))),
-                ui.tags.tr(ui.tags.td("Order Type"), ui.tags.td(draft.order_type)),
-                ui.tags.tr(ui.tags.td("Estimated Value"), ui.tags.td(f"${draft.estimated_value:.2f}")),
-                ui.tags.tr(ui.tags.td("Blocked"), ui.tags.td(str(draft.blocked))),
+                ui.tags.tr(ui.tags.th("字段" if zh else "Field"), ui.tags.th("数值" if zh else "Value")),
+                ui.tags.tr(ui.tags.td("草稿编号" if zh else "Draft ID"), ui.tags.td(draft.draft_id)),
+                ui.tags.tr(ui.tags.td("模式" if zh else "Mode"), ui.tags.td("模拟" if zh and draft.mode == "paper" else draft.mode)),
+                ui.tags.tr(ui.tags.td("股票代码" if zh else "Symbol"), ui.tags.td(draft.symbol)),
+                ui.tags.tr(ui.tags.td("操作" if zh else "Action"), ui.tags.td(localize_cell_zh(draft.action) if zh else draft.action)),
+                ui.tags.tr(ui.tags.td("数量" if zh else "Quantity"), ui.tags.td(str(draft.quantity))),
+                ui.tags.tr(ui.tags.td("订单类型" if zh else "Order Type"), ui.tags.td(localize_cell_zh(draft.order_type) if zh else draft.order_type)),
+                ui.tags.tr(ui.tags.td("估算金额" if zh else "Estimated Value"), ui.tags.td(f"${draft.estimated_value:.2f}")),
+                ui.tags.tr(ui.tags.td("是否拦截" if zh else "Blocked"), ui.tags.td(("是" if draft.blocked else "否") if zh else str(draft.blocked))),
                 class_="table table-sm",
             ),
-            ui.h5("Risk Checks"),
+            ui.h5("风险检查" if zh else "Risk Checks"),
             checks,
-            ui.h5("Schwab Payload Preview"),
+            ui.h5("Schwab 数据预览" if zh else "Schwab Payload Preview"),
             ui.tags.pre(str(payload)),
         )
+
+    def translated_order_message(message: str) -> str:
+        if input.language() != "zh":
+            return message
+        translations = {
+            "Draft generated. Review risk checks and confirm before submitting.": "订单草稿已生成。请检查风险项并确认后再提交。",
+            "No draft to submit. Generate an order draft first.": "没有可提交的草稿，请先生成订单草稿。",
+            "Submission blocked: confirmation checkbox is not selected.": "提交已拦截：尚未勾选确认框。",
+            "Submission blocked by pre-trade risk checks. Logged as blocked.": "交易前风险检查已拦截该订单，并已记录。",
+            "Paper order submitted to local log. No broker order was sent.": "模拟订单已记录到本地，未向券商发送任何订单。",
+        }
+        return translations.get(str(message), str(message))
 
     @render.text
     def order_submit_status():
         if not on_main_nav("Schwab Link"):
             return ""
-        return order_message.get()
+        return translated_order_message(order_message.get())
 
     @render.data_frame
     def order_log_table():
         if not on_main_nav("Schwab Link"):
-            return render.DataGrid(pd.DataFrame())
+            return localized_data_grid(pd.DataFrame())
         order_log_tick.get()
-        return render.DataGrid(read_order_log().tail(50), filters=True, height="360px")
+        return localized_data_grid(read_order_log().tail(50), filters=True, height="360px")
 
     @render.data_frame
     def strategy_signal_table():
-        return render.DataGrid(strategy_signals(), filters=True, height="280px")
+        return localized_data_grid(strategy_signals(), filters=True, height="280px")
 
     @reactive.Effect
     @reactive.event(input.run_ai_paper)
@@ -4662,7 +5309,21 @@ def server(input: Inputs, output: Outputs, session: Session):
     @render.text
     def paper_status():
         paper_tick.get()
-        return paper_message.get() or "AI paper trading is ready. Run a simulation step to let all agents act."
+        message = paper_message.get() or "AI paper trading is ready. Run a simulation step to let all agents act."
+        if input.language() != "zh":
+            return message
+        if message == "AI paper trading is ready. Run a simulation step to let all agents act.":
+            return "AI 策略模拟交易已就绪。运行一次模拟，让各个策略分别做出决策。"
+        if message == "Simulation step complete. No strategy opened or closed a position.":
+            return "本次模拟已完成，没有策略建立或关闭仓位。"
+        match = re.search(r"Watchlist paper cycle finished for (\d+) symbols with (\d+) trade events", message)
+        if match:
+            return f"自选范围模拟周期已完成：分析 {match.group(1)} 只股票，产生 {match.group(2)} 条交易事件。"
+        match = re.search(r"Watchlist paper cycle finished with (\d+) events and (\d+) errors", message)
+        if match:
+            return f"自选范围模拟周期已完成：产生 {match.group(1)} 条交易事件，发生 {match.group(2)} 个数据错误。"
+        value = message.replace("opened LONG", "建立做多仓位").replace("opened SHORT", "建立做空仓位").replace(": closed", "：已平仓")
+        return zh_dynamic_message(value)
 
     @reactive.Calc
     def paper_trades_marked():
@@ -4672,17 +5333,17 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     @render.data_frame
     def paper_summary_table():
-        return render.DataGrid(summarize_performance(paper_trades_marked()), height="260px")
+        return localized_data_grid(summarize_performance(paper_trades_marked()), height="260px")
 
     @render.data_frame
     def agent_trust_table():
-        return render.DataGrid(trust_score_table(paper_trades_marked(), strategy_signals()), filters=True, height="300px")
+        return localized_data_grid(trust_score_table(paper_trades_marked(), strategy_signals()), filters=True, height="300px")
 
     @render.data_frame
     def paper_trade_table():
         trades = paper_trades_marked()
         if trades.empty:
-            return render.DataGrid(pd.DataFrame({"message": ["No simulated AI trades yet."]}), height="360px")
+            return localized_data_grid(pd.DataFrame({"message": ["No simulated AI trades yet."]}), height="360px")
         cols = [
             "strategy",
             "symbol",
@@ -4698,7 +5359,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             "entry_reason",
             "exit_reason",
         ]
-        return render.DataGrid(trades[cols].tail(100), filters=True, height="420px")
+        return localized_data_grid(trades[cols].tail(100), filters=True, height="420px")
 
     @render.text
     def schwab_link_summary():
@@ -4707,28 +5368,31 @@ def server(input: Inputs, output: Outputs, session: Session):
         readiness = schwab_link_readiness()
         configured_count = sum(row["status"] in {"configured", "enabled"} for row in readiness)
         trading_status = schwab_trading_status()["status"]
+        if input.language() == "zh":
+            return f"Schwab 连接：{len(readiness)} 个连接项目中已有 {configured_count} 个完成配置。交易状态：{localize_cell_zh(trading_status)}。"
         return f"Schwab link: {configured_count}/{len(readiness)} connection items configured. Trading status: {trading_status}."
 
     @render.data_frame
     def schwab_link_table():
         if not on_main_nav("Schwab Link"):
-            return render.DataGrid(pd.DataFrame())
-        return render.DataGrid(pd.DataFrame(schwab_link_readiness()), filters=True, height="360px")
+            return localized_data_grid(pd.DataFrame())
+        return localized_data_grid(pd.DataFrame(schwab_link_readiness()), filters=True, height="360px")
 
     @render.ui
     def live_trading_lock_banner():
         if not on_main_nav("Schwab Link"):
             return ui.div()
         locked = env("ALLOW_LIVE_TRADING", "false").lower() != "true"
+        zh = input.language() == "zh"
         if locked:
             return ui.div(
-                ui.strong("Live trading is locked."),
-                ui.p("This execution feature is still under development. Schwab account access is read-only here; AI recommendations remain paper/simulation outputs unless live trading is explicitly enabled and the user confirms an order."),
+                ui.strong("真实交易已锁定。" if zh else "Live trading is locked."),
+                ui.p("下单功能仍在开发中。当前 Schwab 账户仅供只读访问；除非明确启用真实交易且用户确认订单，AI 建议始终只用于模拟。" if zh else "This execution feature is still under development. Schwab account access is read-only here; AI recommendations remain paper/simulation outputs unless live trading is explicitly enabled and the user confirms an order."),
                 style="border: 1px solid rgba(245,158,11,.45); background: #151007; color: #ffd18a; border-radius: 8px; padding: 12px; margin-bottom: 14px;",
             )
         return ui.div(
-            ui.strong("Live trading switch is enabled."),
-            ui.p("Proceed carefully. Every live order still requires draft review and explicit confirmation."),
+            ui.strong("真实交易开关已启用。" if zh else "Live trading switch is enabled."),
+            ui.p("请谨慎操作。每一笔真实订单仍必须检查草稿并由用户明确确认。" if zh else "Proceed carefully. Every live order still requires draft review and explicit confirmation."),
             style="border: 1px solid rgba(255,123,123,.45); background: #170909; color: #ffaaaa; border-radius: 8px; padding: 12px; margin-bottom: 14px;",
         )
 
@@ -4748,56 +5412,67 @@ def server(input: Inputs, output: Outputs, session: Session):
     def schwab_account_status():
         if not on_main_nav("Schwab Link"):
             return ""
-        return schwab_account_message.get()
+        message = schwab_account_message.get()
+        if input.language() != "zh":
+            return message
+        if message == "Schwab read-only account view is ready. Click refresh to load balances, positions, and recent orders.":
+            return "Schwab 只读账户页面已就绪。点击刷新即可加载余额、持仓和近期订单。"
+        if message == "Schwab read-only account data refreshed. No order was submitted.":
+            return "Schwab 只读账户数据已刷新，没有提交任何订单。"
+        if message.startswith("Could not refresh Schwab account data:"):
+            return "无法刷新 Schwab 账户数据：" + message.split(":", 1)[-1].strip()
+        return zh_dynamic_message(message)
 
     @render.data_frame
     def schwab_account_numbers_table():
         if not on_main_nav("Schwab Link"):
-            return render.DataGrid(pd.DataFrame())
+            return localized_data_grid(pd.DataFrame())
         frame = schwab_account_numbers_frame.get()
         if frame.empty:
-            return render.DataGrid(pd.DataFrame({"message": ["No linked account data loaded yet."]}), height="180px")
+            return localized_data_grid(pd.DataFrame({"message": ["No linked account data loaded yet."]}), height="180px")
         display = frame.copy()
         if "hash_value" in display.columns:
             display["hash_value"] = display["hash_value"].astype(str).str[:8] + "..."
-        return render.DataGrid(display, filters=True, height="220px")
+        return localized_data_grid(display, filters=True, height="220px")
 
     @render.data_frame
     def schwab_account_summary_table():
         if not on_main_nav("Schwab Link"):
-            return render.DataGrid(pd.DataFrame())
+            return localized_data_grid(pd.DataFrame())
         frame = schwab_account_summary_value.get()
         if frame.empty:
-            return render.DataGrid(pd.DataFrame({"message": ["No account summary loaded yet."]}), height="260px")
-        return render.DataGrid(frame, filters=True, height="320px")
+            return localized_data_grid(pd.DataFrame({"message": ["No account summary loaded yet."]}), height="260px")
+        return localized_data_grid(frame, filters=True, height="320px")
 
     @render.data_frame
     def schwab_positions_table():
         if not on_main_nav("Schwab Link"):
-            return render.DataGrid(pd.DataFrame())
+            return localized_data_grid(pd.DataFrame())
         frame = schwab_positions_value.get()
         if frame.empty:
-            return render.DataGrid(pd.DataFrame({"message": ["No positions loaded yet."]}), height="260px")
-        return render.DataGrid(frame, filters=True, height="360px")
+            return localized_data_grid(pd.DataFrame({"message": ["No positions loaded yet."]}), height="260px")
+        return localized_data_grid(frame, filters=True, height="360px")
 
     @render.data_frame
     def schwab_orders_table():
         if not on_main_nav("Schwab Link"):
-            return render.DataGrid(pd.DataFrame())
+            return localized_data_grid(pd.DataFrame())
         frame = schwab_orders_value.get()
         if frame.empty:
-            return render.DataGrid(pd.DataFrame({"message": ["No recent orders loaded yet."]}), height="260px")
-        return render.DataGrid(frame, filters=True, height="360px")
+            return localized_data_grid(pd.DataFrame({"message": ["No recent orders loaded yet."]}), height="260px")
+        return localized_data_grid(frame, filters=True, height="360px")
 
     @render.text
     def replay_note():
+        if input.language() == "zh":
+            return "策略回放会使用近期历史 K 线进行轻量级模拟，用于估算各策略在当前规则下可能如何表现。"
         return "Replay is a lightweight historical dry-run over recent bars. It estimates how each strategy would have behaved with current rules."
 
     @render.data_frame
     def strategy_replay_table():
         _, news_score, _, _, _ = news_data()
         _, prob, _, _ = signal_snapshot()
-        return render.DataGrid(replay_strategies(feature_data(), news_score, prob), filters=True, height="420px")
+        return localized_data_grid(replay_strategies(feature_data(), news_score, prob), filters=True, height="420px")
 
     @render.data_frame
     def confidence_breakdown_table():
@@ -4815,7 +5490,7 @@ def server(input: Inputs, output: Outputs, session: Session):
                 rows.append({"component": "Model", "signal": row.model, "value": f"{row.latest_up_probability:.1%}", "note": f"weight {row.dynamic_weight:.1%}; {row.status}"})
         for row in signals.itertuples():
             rows.append({"component": "Strategy", "signal": row.strategy, "value": f"{row.action} ({row.confidence:.1%})", "note": row.reason})
-        return render.DataGrid(pd.DataFrame(rows), filters=True, height="520px")
+        return localized_data_grid(pd.DataFrame(rows), filters=True, height="520px")
 
     @render.data_frame
     def data_health_table():
@@ -4829,7 +5504,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         rows.extend({"area": "Market", **row} for row in market.status)
         rows.extend({"area": "News", **row} for row in news_status_rows)
         rows.append({"area": "Trading", **schwab_trading_status()})
-        return render.DataGrid(pd.DataFrame(rows), filters=True, height="520px")
+        return localized_data_grid(pd.DataFrame(rows), filters=True, height="520px")
 
     @render.data_frame
     def event_risk_table():
@@ -4841,16 +5516,16 @@ def server(input: Inputs, output: Outputs, session: Session):
             {"event_type": "News Sentiment", "status": "active", "risk": "high" if abs(news_score) > 0.35 else "normal", "note": f"score={news_score:.3f}; keywords={keywords}"},
             {"event_type": "Regulatory / Legal", "status": "keyword monitored", "risk": "medium", "note": "Triggered through news NLP keywords such as SEC, FINRA, lawsuit, investigation."},
         ]
-        return render.DataGrid(pd.DataFrame(rows), filters=True, height="420px")
+        return localized_data_grid(pd.DataFrame(rows), filters=True, height="420px")
 
     @render.data_frame
     def portfolio_risk_table():
         trades = paper_trades_marked()
         if trades.empty:
-            return render.DataGrid(pd.DataFrame({"message": ["No simulated portfolio exposure yet."]}), height="360px")
+            return localized_data_grid(pd.DataFrame({"message": ["No simulated portfolio exposure yet."]}), height="360px")
         open_trades = trades[trades["status"] == "OPEN"].copy()
         if open_trades.empty:
-            return render.DataGrid(pd.DataFrame({"message": ["No open simulated positions."]}), height="360px")
+            return localized_data_grid(pd.DataFrame({"message": ["No open simulated positions."]}), height="360px")
         open_trades["market_value"] = open_trades["current_price"] * open_trades["quantity"]
         total_value = float(open_trades["market_value"].sum())
         grouped = open_trades.groupby("symbol", as_index=False).agg(
@@ -4860,7 +5535,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         )
         grouped["portfolio_weight"] = grouped["market_value"] / total_value if total_value else 0
         grouped["concentration_flag"] = grouped["portfolio_weight"].apply(lambda x: "High" if x > 0.5 else "Normal")
-        return render.DataGrid(grouped, filters=True, height="420px")
+        return localized_data_grid(grouped, filters=True, height="420px")
 
 
 app = App(app_ui, server)

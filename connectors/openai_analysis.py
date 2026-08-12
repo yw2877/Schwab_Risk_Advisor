@@ -25,8 +25,10 @@ def clear_ai_result_cache() -> None:
         _AI_RESULT_CACHE.clear()
 
 
-def _local_market_read(index_frame: pd.DataFrame, notable_frame: pd.DataFrame) -> str:
+def _local_market_read(index_frame: pd.DataFrame, notable_frame: pd.DataFrame, language: str = "en") -> str:
     if index_frame.empty:
+        if language == "zh":
+            return "暂时没有可用的市场指数数据。请连接行情数据源并刷新后，再运行 GPT 分析。"
         return "Market index data is not available yet. Connect market data providers and refresh before running GPT analysis."
 
     leaders = index_frame.sort_values("recent_return_pct", ascending=False).head(2)
@@ -34,6 +36,12 @@ def _local_market_read(index_frame: pd.DataFrame, notable_frame: pd.DataFrame) -
     leader_text = ", ".join(f"{row.symbol} {row.recent_return_pct:.2f}%" for row in leaders.itertuples())
     laggard_text = ", ".join(f"{row.symbol} {row.recent_return_pct:.2f}%" for row in laggards.itertuples())
     alert_count = 0 if notable_frame.empty else int((notable_frame["alert_level"] != "Normal").sum())
+    if language == "zh":
+        return (
+            "本地备用分析：当前市场整体多空混合。"
+            f"相对领先：{leader_text}。相对落后：{laggard_text}。"
+            f"监控范围内共有 {alert_count} 条需关注预警。配置 OPENAI_API_KEY 后可启用 GPT 叙述分析。"
+        )
     return (
         "Local fallback analysis: current index tone is mixed. "
         f"Relative leaders: {leader_text}. Relative laggards: {laggard_text}. "
@@ -41,9 +49,16 @@ def _local_market_read(index_frame: pd.DataFrame, notable_frame: pd.DataFrame) -
     )
 
 
-def _call_openai_text(task_payload: dict[str, Any], system_prompt: str, max_output_tokens: int = 850) -> str:
+def _call_openai_text(
+    task_payload: dict[str, Any],
+    system_prompt: str,
+    max_output_tokens: int = 850,
+    language: str = "en",
+) -> str:
     api_key = env("OPENAI_API_KEY")
     if not api_key:
+        if language == "zh":
+            return "尚未配置 GPT。请添加 OPENAI_API_KEY 以启用高级文字分析。"
         return "GPT is not configured. Add OPENAI_API_KEY to enable premium narrative analysis."
 
     model = env("OPENAI_MODEL", "gpt-5.6-sol")
@@ -79,8 +94,12 @@ def _call_openai_text(task_payload: dict[str, Any], system_prompt: str, max_outp
             data = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
+        if language == "zh":
+            return f"GPT 分析失败：HTTP {exc.code}。{detail[:320]}"
         return f"GPT analysis failed: HTTP {exc.code}. {detail[:320]}"
     except Exception as exc:
+        if language == "zh":
+            return f"GPT 分析失败：{exc}"
         return f"GPT analysis failed: {exc}"
 
     if data.get("output_text"):
@@ -93,33 +112,48 @@ def _call_openai_text(task_payload: dict[str, Any], system_prompt: str, max_outp
         for content in item.get("content", []):
             if content.get("type") in {"output_text", "text"}:
                 chunks.append(str(content.get("text", "")))
-    result = "\n".join(part for part in chunks if part).strip() or "GPT returned no readable analysis."
-    if result != "GPT returned no readable analysis.":
+    empty_result = "GPT 未返回可读取的分析。" if language == "zh" else "GPT returned no readable analysis."
+    result = "\n".join(part for part in chunks if part).strip() or empty_result
+    if result != empty_result:
         with _AI_RESULT_CACHE_LOCK:
             _AI_RESULT_CACHE[cache_key] = (now, result)
     return result
 
 
-def analyze_market_with_gpt(index_frame: pd.DataFrame, notable_frame: pd.DataFrame, news_frame: pd.DataFrame) -> str:
+def analyze_market_with_gpt(
+    index_frame: pd.DataFrame,
+    notable_frame: pd.DataFrame,
+    news_frame: pd.DataFrame,
+    language: str = "en",
+) -> str:
     """Return a concise client-facing market analysis.
 
     The app remains usable without an OpenAI key; in that case it returns a deterministic local summary.
     """
 
     if not env("OPENAI_API_KEY"):
-        return _local_market_read(index_frame, notable_frame)
+        return _local_market_read(index_frame, notable_frame, language)
+    chinese = language == "zh"
     return _call_openai_text(
         {
             "index_data": index_frame.head(20).to_dict(orient="records"),
             "notable_watchlist_data": notable_frame.head(20).to_dict(orient="records"),
             "hot_news": news_frame.head(20).to_dict(orient="records"),
-            "task": "Summarize current market tone, key risks, and what kind of trades AI portfolios should favor.",
+            "task": (
+                "用简体中文总结当前市场基调、主要风险，以及 AI 模拟组合应偏好的交易类型。"
+                if chinese
+                else "Summarize current market tone, key risks, and what kind of trades AI portfolios should favor."
+            ),
         },
         (
-            "You are a cautious premium market analyst. Produce concise educational analysis only. "
+            "你是一名谨慎的高级市场分析师。请只用简体中文输出简洁、易懂的教育性分析。"
+            "保留股票代码和 GPT、Schwab、MACD、RSI 等专有名词，不要声称结果确定，并说明交易想法需要用户确认。"
+            if chinese
+            else "You are a cautious premium market analyst. Produce concise educational analysis only. "
             "Do not claim certainty. Mention that trade ideas require user confirmation."
         ),
         max_output_tokens=750,
+        language=language,
     )
 
 
