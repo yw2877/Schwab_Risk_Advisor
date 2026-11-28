@@ -104,7 +104,8 @@ def account_page(zh: bool, register: bool = False, account=None, error: str = ""
     return HTMLResponse("<!doctype html>" + str(content), status_code=status, headers={
         "Cache-Control": "no-store",
         "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-        "Referrer-Policy": "no-referrer",
+        # Keep the Origin header on same-origin form submissions for CSRF checks.
+        "Referrer-Policy": "same-origin",
     })
 
 
