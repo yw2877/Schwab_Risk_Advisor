@@ -120,6 +120,138 @@ def _call_openai_text(
     return result
 
 
+def analyze_news_features_with_gpt(
+    candidates: pd.DataFrame,
+    max_candidates: int = 16,
+) -> tuple[pd.DataFrame, str]:
+    """Return structured, decision-safe news features for shortlisted symbols.
+
+    The LLM classifies news; it does not choose quantities or place trades.
+    Portfolio sizing remains deterministic and auditable in the recommendation
+    engine. If GPT is unavailable, callers keep the lexical NLP score.
+    """
+
+    api_key = env("OPENAI_API_KEY")
+    if not api_key:
+        return pd.DataFrame(), "Lexical NLP fallback: OPENAI_API_KEY is not configured."
+    if candidates.empty or "symbol" not in candidates.columns:
+        return pd.DataFrame(), "Lexical NLP fallback: no shortlisted news candidates were available."
+    columns = [column for column in ["symbol", "news_score", "news_headlines", "news_keywords"] if column in candidates.columns]
+    records = candidates[columns].head(max(1, min(30, int(max_candidates)))).fillna("").to_dict(orient="records")
+    if not records:
+        return pd.DataFrame(), "Lexical NLP fallback: no shortlisted news candidates were available."
+
+    model = env("OPENAI_NEWS_MODEL", env("OPENAI_MODEL", "gpt-5.6-sol"))
+    schema = {
+        "type": "object",
+        "properties": {
+            "signals": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "symbol": {"type": "string"},
+                        "llm_news_direction": {"type": "number", "minimum": -1, "maximum": 1},
+                        "llm_news_relevance": {"type": "number", "minimum": 0, "maximum": 1},
+                        "llm_news_novelty": {"type": "number", "minimum": 0, "maximum": 1},
+                        "llm_event_risk": {"type": "number", "minimum": 0, "maximum": 1},
+                        "llm_news_confidence": {"type": "number", "minimum": 0, "maximum": 1},
+                        "llm_news_horizon": {"type": "string", "enum": ["intraday", "days", "weeks", "structural", "unknown"]},
+                        "llm_news_summary": {"type": "string"},
+                    },
+                    "required": [
+                        "symbol",
+                        "llm_news_direction",
+                        "llm_news_relevance",
+                        "llm_news_novelty",
+                        "llm_event_risk",
+                        "llm_news_confidence",
+                        "llm_news_horizon",
+                        "llm_news_summary",
+                    ],
+                    "additionalProperties": False,
+                },
+            }
+        },
+        "required": ["signals"],
+        "additionalProperties": False,
+    }
+    task = {
+        "candidates": records,
+        "instructions": (
+            "Classify only the supplied headlines. Direction is expected price impact from -1 bearish to +1 bullish. "
+            "Relevance measures whether the headline is genuinely about the symbol. Novelty discounts repeated or generic headlines. "
+            "Event risk measures gap/uncertainty risk, not direction. Be conservative when details are missing."
+        ),
+    }
+    payload = {
+        "model": model,
+        "input": [
+            {
+                "role": "system",
+                "content": (
+                    "You are a financial-news classification component. Return structured features only. "
+                    "Do not recommend trades, quantities, leverage, targets, or stops. Do not infer facts absent from the headlines."
+                ),
+            },
+            {"role": "user", "content": json.dumps(task, default=str)},
+        ],
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "news_intelligence",
+                "strict": True,
+                "schema": schema,
+            }
+        },
+        "max_output_tokens": 1800,
+        "store": False,
+    }
+    cache_material = json.dumps(payload, default=str, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    cache_key = "news-json-" + hashlib.sha256(cache_material).hexdigest()
+    cache_seconds = max(10.0, float(env("AI_RESULT_CACHE_SECONDS", "60") or 60))
+    now = time.time()
+    with _AI_RESULT_CACHE_LOCK:
+        cached = _AI_RESULT_CACHE.get(cache_key)
+        if cached and now - cached[0] < cache_seconds:
+            try:
+                parsed = json.loads(cached[1])
+                return pd.DataFrame(parsed.get("signals", [])), "LLM + lexical NLP (cached structured analysis)."
+            except Exception:
+                pass
+    request = urllib.request.Request(
+        "https://api.openai.com/v1/responses",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=45) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return pd.DataFrame(), f"Lexical NLP fallback: GPT news classification returned HTTP {exc.code}."
+    except Exception as exc:
+        return pd.DataFrame(), f"Lexical NLP fallback: GPT news classification was unavailable ({exc})."
+    output_text = str(data.get("output_text", "") or "").strip()
+    if not output_text:
+        chunks = []
+        for item in data.get("output", []):
+            for content in item.get("content", []):
+                if content.get("type") in {"output_text", "text"}:
+                    chunks.append(str(content.get("text", "")))
+        output_text = "".join(chunks).strip()
+    try:
+        parsed = json.loads(output_text)
+        frame = pd.DataFrame(parsed.get("signals", []))
+    except Exception:
+        return pd.DataFrame(), "Lexical NLP fallback: GPT returned an unreadable structured-news response."
+    if frame.empty:
+        return pd.DataFrame(), "Lexical NLP fallback: GPT returned no usable news signals."
+    with _AI_RESULT_CACHE_LOCK:
+        _AI_RESULT_CACHE[cache_key] = (now, json.dumps(parsed, separators=(",", ":")))
+    return frame, "LLM + lexical NLP structured news analysis is active."
+
+
 def analyze_market_with_gpt(
     index_frame: pd.DataFrame,
     notable_frame: pd.DataFrame,

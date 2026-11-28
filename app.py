@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+import asyncio
 import math
 import re
 import subprocess
@@ -19,7 +20,8 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-from shiny import App, Inputs, Outputs, Session, reactive, render, ui
+from shiny import App, Inputs, Outputs, Session, reactive, render, req, ui
+from shiny.types import SilentException
 from shinywidgets import output_widget, render_plotly
 from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
@@ -32,9 +34,11 @@ from connectors.market_data import MarketResult, clear_market_data_cache, load_m
 from connectors.news import clear_news_cache, fetch_multi_source_news, status_frame
 from connectors.openai_analysis import (
     analyze_market_with_gpt,
+    analyze_news_features_with_gpt,
     clear_ai_result_cache,
 )
 from connectors.realtime_market import get_market_data_hub
+from connectors.site_account_web import attach_account_routes, session_token
 from connectors.schwab_account import account_summary_frame, fetch_account_numbers, orders_frame, positions_frame
 from connectors.schwab_trading import place_equity_order, schwab_link_readiness, schwab_trading_status
 from engine.alerts import AlertRuleConfig, evaluate_alerts
@@ -60,6 +64,11 @@ from engine.ai_portfolio_manager import (
     start_new_portfolio_run,
     summarize_portfolio,
 )
+from engine.adaptive_recommendation import (
+    build_client_trade_recommendations,
+    merge_llm_news_signals,
+    parse_holdings,
+)
 from engine.customer_experience import (
     build_named_portfolio_summaries,
     build_near_term_order_ideas,
@@ -67,7 +76,9 @@ from engine.customer_experience import (
 )
 from engine.manual_paper_trading import (
     apply_manual_paper_order,
+    apply_recommended_paper_plan,
     empty_manual_trades,
+    manual_paper_holdings,
     mark_manual_to_market,
     read_manual_trades,
     save_manual_trades,
@@ -84,6 +95,8 @@ from engine.margin_simulator import (
 )
 from engine.market_scanner import (
     fresh_scan_cache,
+    full_market_screen_status,
+    read_full_market_screen,
     read_scan_state,
     scan_cache_status,
 )
@@ -107,6 +120,8 @@ from engine.performance_validation import (
     validation_kpis,
 )
 from engine.realtime_pnl import get_realtime_pnl_tracker
+from engine.paper_storage import paper_storage
+from engine.site_accounts import SITE_ACCOUNTS
 from engine.trading import (
     RiskLimits,
     append_order_log,
@@ -628,7 +643,6 @@ def train_models(features_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame,
         "vwap_gap",
         "stoch_k",
         "adx_14",
-        "news_score",
     ]
     model_df = features_df.dropna(subset=feature_cols + ["target_up_5d"]).copy()
     if len(model_df) < 90 or model_df["target_up_5d"].nunique() < 2:
@@ -689,14 +703,20 @@ def train_models(features_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame,
         "evolution_score"
     ].sum()
     metrics_df["dynamic_weight"] = metrics_df["dynamic_weight"].round(3)
-    ensemble_prob = float(
+    technical_ensemble_prob = float(
         (metrics_df["latest_up_probability"] * metrics_df["dynamic_weight"]).sum()
     )
+    latest_news_score = float(pd.to_numeric(features_df.get("news_score", pd.Series([0.0])), errors="coerce").fillna(0.0).tail(1).iloc[0])
+    clipped_probability = float(np.clip(technical_ensemble_prob, 0.01, 0.99))
+    technical_log_odds = math.log(clipped_probability / (1.0 - clipped_probability))
+    ensemble_prob = float(1.0 / (1.0 + math.exp(-(technical_log_odds + latest_news_score * 0.70))))
     ensemble_df = pd.DataFrame(
         {
-            "item": ["Weighted ensemble probability", "Best current model"],
+            "item": ["Weighted ensemble probability", "Technical-only probability", "Current news NLP overlay", "Best current model"],
             "value": [
                 f"{ensemble_prob:.1%}",
+                f"{technical_ensemble_prob:.1%}",
+                f"{latest_news_score:+.3f}",
                 metrics_df.sort_values("dynamic_weight", ascending=False).iloc[0]["model"],
             ],
         }
@@ -720,24 +740,25 @@ def ensemble_probability(ensemble: pd.DataFrame) -> float:
     return float(value) / 100
 
 
-def tradingview_iframe(symbol_text: str, height: int = 520, locale: str = "en"):
+def tradingview_iframe(symbol_text: str, height: int = 520, locale: str = "en", cache_key: int | None = None):
+    params = {
+        "symbol": symbol_text or "NASDAQ:AAPL",
+        "interval": "60",
+        "theme": "light",
+        "style": "1",
+        "locale": locale,
+        "timezone": "America/New_York",
+        "session": "extended",
+        "toolbar_bg": "#f1f3f6",
+        "hide_top_toolbar": "0",
+        "hide_side_toolbar": "0",
+        "allow_symbol_change": "1",
+    }
+    if cache_key is not None:
+        params["_refresh"] = str(cache_key)
     src = (
         "https://s.tradingview.com/widgetembed/?"
-        + urllib.parse.urlencode(
-            {
-                "symbol": symbol_text or "NASDAQ:AAPL",
-                "interval": "60",
-                "theme": "light",
-                "style": "1",
-                "locale": locale,
-                "timezone": "America/New_York",
-                "session": "extended",
-                "toolbar_bg": "#f1f3f6",
-                "hide_top_toolbar": "0",
-                "hide_side_toolbar": "0",
-                "allow_symbol_change": "1",
-            }
-        )
+        + urllib.parse.urlencode(params)
     )
     return ui.tags.iframe(
         src=src,
@@ -746,16 +767,10 @@ def tradingview_iframe(symbol_text: str, height: int = 520, locale: str = "en"):
 
 
 def tradingview_exchange_symbol(raw_symbol: str) -> str:
-    symbol_value = (raw_symbol or "TSLA").upper()
-    if ":" in symbol_value:
-        return symbol_value
-    nasdaq = {"TSLA", "AAPL", "MSFT", "NVDA", "QQQ", "GOOGL", "GOOG", "AMZN", "META", "NFLX"}
-    nyse = {"SCHW", "SPY", "DIA", "IWM", "VXX", "XLF", "XLK", "XLE", "XLV", "XLY", "XLP", "XLI", "XLU", "XLB", "XLRE"}
-    if symbol_value in nasdaq:
-        return f"NASDAQ:{symbol_value}"
-    if symbol_value in nyse:
-        return f"NYSEARCA:{symbol_value}" if symbol_value in {"SPY", "DIA", "IWM", "VXX", "XLF", "XLK", "XLE", "XLV", "XLY", "XLP", "XLI", "XLU", "XLB", "XLRE"} else f"NYSE:{symbol_value}"
-    return f"NASDAQ:{symbol_value}"
+    raw_value = str(raw_symbol or "TSLA").strip().upper()
+    if ":" in raw_value:
+        _, raw_value = raw_value.split(":", 1)
+    return normalize_symbol(raw_value)
 
 
 def market_judgment_from_frames(opportunities: pd.DataFrame, notable: pd.DataFrame) -> str:
@@ -1040,7 +1055,16 @@ def market_session_status(now: datetime | None = None) -> dict[str, str]:
     return {"state": state, "time": current.strftime("%Y-%m-%d %H:%M:%S %Z"), "note": note}
 
 
-app_ui = ui.page_fluid(
+def app_ui(request):
+    token = session_token(request)
+    account = SITE_ACCOUNTS.current(token)
+    admin = bool(account and account.is_admin)
+    lang = "zh" if request.query_params.get("lang") == "zh" else "en"
+    return ui.page_fluid(*app_layout(bool(account), admin, lang), title="AI Market Advisor")
+
+
+def app_layout(signed_in: bool, admin: bool, lang: str):
+    return (
     ui.tags.style(
         """
         body { background: #050807; color: #e7f8ee; }
@@ -1254,8 +1278,28 @@ app_ui = ui.page_fluid(
         .pulse-row { display: grid; grid-template-columns: 1fr auto; gap: 12px; border-bottom: 1px solid rgba(46, 255, 151, .10); padding: 9px 0; }
         .pulse-row .k { color: #8aa394; font-size: 12px; text-transform: uppercase; }
         .pulse-row .v { color: #e7f8ee; font-weight: 780; }
-        .idea-toolbar { display: flex; justify-content: space-between; gap: 12px; align-items: center; margin-bottom: 12px; }
-        .idea-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+        .idea-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: start; margin-bottom: 12px; width: 100%; min-width: 0; }
+        .idea-toolbar > * { min-width: 0; max-width: 100%; }
+        .idea-toolbar .btn { width: max-content; min-width: 138px; max-width: 100%; white-space: normal; overflow-wrap: break-word; text-align: center; justify-self: end; }
+        .home-pulse-band { padding: 16px 0; margin: 14px 0; border-top: 1px solid rgba(46,255,151,.16); border-bottom: 1px solid rgba(46,255,151,.16); }
+        .home-pulse-band h4 { font-size: 18px; margin-bottom: 10px; }
+        .home-pulse-band .pulse-stack { grid-template-columns: repeat(4, minmax(0, 1fr)); column-gap: 24px; row-gap: 4px; margin-top: 0; }
+        .home-pulse-band .pulse-row { padding: 6px 0; font-size: 13px; }
+        .home-pulse-band .portfolio-view { margin-top: 8px; }
+        .home-ideas-section { padding: 12px 0 18px; min-width: 0; }
+        .home-ideas-section .idea-toolbar h4 { margin-bottom: 6px; }
+        .home-ideas-section .idea-toolbar .section-note { margin: 0; }
+        .idea-actions { display: flex; gap: 10px; align-items: start; justify-content: end; flex-wrap: wrap; }
+        .idea-actions .shiny-html-output:empty { display: none; }
+        .client-plan-controls { display: grid; grid-template-columns: minmax(170px, .8fr) minmax(140px, .55fr) minmax(0, 1.65fr); gap: 14px; align-items: end; margin: 12px 0; width: 100%; }
+        .client-plan-controls > * { min-width: 0; max-width: 100%; }
+        .client-plan-controls > :last-child { grid-column: auto; }
+        .client-plan-controls > .form-group { margin-bottom: 0; }
+        .client-plan-controls .form-group, .client-plan-controls textarea, .client-plan-controls input, .client-plan-controls select { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; }
+        .client-plan-controls textarea { resize: vertical; }
+        .client-plan-summary { border: 1px solid rgba(46,255,151,.14); background: #050b08; border-radius: 8px; padding: 11px 13px; color: #b7d2c0; margin-bottom: 12px; line-height: 1.45; }
+        .idea-card .portfolio-proof { margin-top: 9px; padding-top: 8px; border-top: 1px solid rgba(46,255,151,.12); color: #8fd8ae; font-size: 12px; line-height: 1.4; }
+        .idea-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
         .idea-card { border: 1px solid rgba(46, 255, 151, .18); background: #07110c; border-radius: 8px; padding: 13px; min-height: 185px; }
         .idea-card .top { display: flex; justify-content: space-between; gap: 10px; align-items: start; }
         .idea-card .symbol { color: #e7f8ee; font-size: 22px; font-weight: 850; }
@@ -1265,6 +1309,15 @@ app_ui = ui.page_fluid(
         .idea-card .meta { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 11px; }
         .idea-card .meta div { border: 1px solid rgba(46, 255, 151, .10); border-radius: 7px; padding: 7px; color: #8aa394; font-size: 12px; }
         .idea-card .meta strong { display: block; color: #e7f8ee; font-size: 14px; margin-top: 2px; }
+        .home-ideas-section .idea-card { min-width: 0; }
+        .home-ideas-section .idea-card .meta { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+        .home-ideas-section .idea-card .meta div { border: 0; border-radius: 0; padding: 0; overflow-wrap: anywhere; }
+        .home-ideas-section .idea-card .portfolio-proof, .home-ideas-section .idea-card .reason { font-size: 12px; }
+        .paper-apply-status { margin: 8px 0 12px; color: #ffcd7a; font-size: 13px; }
+        .modal-content:has(.paper-plan-feedback) { background: #0b1510; color: #e7f8ee; border: 1px solid #285a3c; border-radius: 8px; }
+        .modal-content:has(.paper-plan-feedback) .modal-header, .modal-content:has(.paper-plan-feedback) .modal-footer { border-color: #234632; }
+        .modal-content:has(.paper-plan-feedback) .modal-title { font-size: 18px; line-height: 1.4; }
+        .paper-plan-feedback { line-height: 1.6; overflow-wrap: anywhere; }
         .validation-kpi-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
         .validation-kpi-card { border: 1px solid rgba(46, 255, 151, .16); background: #050b08; border-radius: 8px; padding: 12px; min-height: 116px; display: flex; flex-direction: column; justify-content: space-between; }
         .validation-kpi-card .metric { color: #8aa394; font-size: 11px; text-transform: uppercase; letter-spacing: .03em; }
@@ -1289,7 +1342,9 @@ app_ui = ui.page_fluid(
         @media (max-width: 900px) { .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
         @media (max-width: 1280px) { .control-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
         @media (max-width: 1100px) { .control-grid, .signal-grid, .price-strip, .portfolio-controls, .plan-grid, .idea-grid, .agent-monitor-grid, .index-context { grid-template-columns: 1fr 1fr; } .scanner-control-grid { grid-template-columns: 1fr 1fr; } .home-grid, .market-summary-grid, .portfolio-hero, .ai-decision-grid { grid-template-columns: 1fr; } .portfolio-grid { grid-template-columns: 1fr 1fr; } }
-        @media (max-width: 560px) { .metric-grid, .control-grid, .signal-grid, .portfolio-controls, .scanner-control-grid, .portfolio-action-row, .portfolio-grid, .plan-grid, .status-row, .idea-grid, .agent-monitor-grid, .index-context, .history-row { grid-template-columns: 1fr; } .scanner-section-head { align-items: stretch; flex-direction: column; } .scanner-section-head .btn { width: 100%; } .top-shell { flex-direction: column; } .idea-toolbar { align-items: stretch; flex-direction: column; } }
+        @media (max-width: 760px) { .idea-toolbar { grid-template-columns: 1fr; } .idea-toolbar .btn { width: 100%; justify-self: stretch; } }
+        @media (max-width: 760px) { .client-plan-controls, .idea-toolbar { grid-template-columns: minmax(0, 1fr); } .idea-actions { justify-content: start; } .idea-toolbar .btn { justify-self: start; } .home-pulse-band .pulse-stack { grid-template-columns: repeat(2, minmax(0, 1fr)); } .home-grid .market-title { flex-direction: column; align-items: stretch; } .home-grid .market-title .control-actions, .home-grid .market-title .shiny-input-container { width: 100%; min-width: 0; max-width: 100%; } }
+        @media (max-width: 560px) { .metric-grid, .control-grid, .signal-grid, .portfolio-controls, .client-plan-controls, .scanner-control-grid, .portfolio-action-row, .portfolio-grid, .plan-grid, .status-row, .idea-grid, .agent-monitor-grid, .index-context, .history-row { grid-template-columns: 1fr; } .client-plan-controls > :last-child { grid-column: auto; } .scanner-section-head { align-items: stretch; flex-direction: column; } .scanner-section-head .btn { width: 100%; } .top-shell { flex-direction: column; } }
         """
     ),
     ui.tags.script(
@@ -1318,6 +1373,9 @@ app_ui = ui.page_fluid(
             "Holdings & Ideas": "持仓与交易想法",
             "Validation": "验证",
             "Manual Paper Trading": "用户模拟交易",
+            "Email sign in": "邮箱登录",
+            "Create account": "创建账户",
+            "My account": "我的账户",
             "Technical Signals": "技术信号",
             "Watchlist Monitor": "自选股监控",
             "News Center": "新闻中心",
@@ -1347,6 +1405,10 @@ app_ui = ui.page_fluid(
             "AI Market Pulse": "AI 市场脉搏",
             "AI Paper Trade Ideas": "AI 模拟交易想法",
             "Generated from the current market universe. Simulation only.": "基于当前市场扫描范围生成，仅用于模拟。",
+            "Customer-specific plan learned from news, K-lines, evolved models, and six AI portfolio strategies. Simulation only.": "根据新闻、K 线、进化模型和六个 AI 组合策略学习生成的客户专属方案，仅用于模拟。",
+            "Total portfolio budget": "投资组合总预算",
+            "Risk preference": "风险偏好",
+            "Current holdings (blank means zero)": "当前持仓（留空表示持仓为零）",
             "Generate ideas": "生成想法",
             "View recommendations": "查看推荐",
             "Hot News": "热点新闻",
@@ -1412,7 +1474,8 @@ app_ui = ui.page_fluid(
             "Current AI Paper Holdings": "当前 AI 模拟持仓",
             "Language": "语言",
             "Risk Mode": "风险模式",
-            "Last Close": "最新收盘",
+            "Last Close": "上一交易日收盘",
+            "Previous Close": "上一交易日收盘",
             "5D Return": "5日收益",
             "Ensemble Up Prob": "集成上涨概率",
             "AI Agent Signals": "AI 智能体信号",
@@ -1496,6 +1559,7 @@ app_ui = ui.page_fluid(
             "Track whether AI portfolio signals are proving themselves through paper P&L, model prediction memory, and portfolio validation.": "通过模拟盈亏、模型预测记录和组合验证，跟踪 AI 组合信号是否经得起验证。",
             "TradingView / Index Inputs": "TradingView / 指数输入",
             "TradingView symbol": "TradingView 标的",
+            "Chart symbol": "图表股票",
             "Validation KPIs": "验证关键指标",
             "Validation history": "验证历史",
             "Validation improves as the app records more paper trades and resolved predictions. Early results should be treated as learning-stage evidence.": "随着系统记录更多模拟交易和已验证预测，验证结果会逐步可靠。早期数据只能视为学习阶段的参考。",
@@ -1533,15 +1597,70 @@ app_ui = ui.page_fluid(
           });
         }
         document.addEventListener('change', function(event) {
-          if (event.target && event.target.id === 'language') translateStaticText(event.target.value);
+          if (event.target && event.target.id === 'language') {
+            const lang = event.target.value;
+            translateStaticText(lang);
+            for (const id of ['site_account_link', 'site_create_account']) {
+              const link = document.getElementById(id);
+              if (link) {
+                const url = new URL(link.href);
+                url.searchParams.set('lang', lang);
+                link.href = url.pathname + url.search;
+              }
+            }
+          }
+        });
+        const primarySymbolStorageKey = 'schwabRiskAdvisor.primarySymbol';
+        function cleanPrimarySymbol(value) {
+          return String(value || '')
+            .trim()
+            .replace(/^[A-Za-z]+:/, '')
+            .replace(/^[,$]+/, '')
+            .split(' - ')[0]
+            .replace(/[^A-Za-z0-9.-]/g, '')
+            .replace(/-/g, '.')
+            .toUpperCase();
+        }
+        function persistPrimarySymbol(value) {
+          const symbol = cleanPrimarySymbol(value);
+          if (!symbol) return;
+          try {
+            localStorage.setItem(primarySymbolStorageKey, symbol);
+            const url = new URL(window.location.href);
+            url.searchParams.set('symbol', symbol);
+            history.replaceState(null, '', url.pathname + url.search + url.hash);
+          } catch (error) {
+            // Ignore storage/history failures; Shiny still receives the selected value.
+          }
+        }
+        function restorePrimarySymbol() {
+          let symbol = '';
+          try {
+            const url = new URL(window.location.href);
+            symbol = cleanPrimarySymbol(url.searchParams.get('symbol')) || cleanPrimarySymbol(localStorage.getItem(primarySymbolStorageKey));
+          } catch (error) {
+            symbol = '';
+          }
+          if (symbol && window.Shiny) {
+            Shiny.setInputValue('restore_primary_symbol', symbol, {priority: 'event'});
+          }
+        }
+        document.addEventListener('change', function(event) {
+          const target = event.target;
+          if (target && (target.id === 'symbol' || target.id === 'chart_symbol')) persistPrimarySymbol(target.value);
+        });
+        document.addEventListener('shiny:inputchanged', function(event) {
+          if (event.name === 'symbol' || event.name === 'chart_symbol') persistPrimarySymbol(event.value);
         });
         document.addEventListener('shiny:value', function() {
           const picker = document.getElementById('language');
           if (picker) setTimeout(function(){ translateStaticText(picker.value); }, 0);
         });
+        document.addEventListener('shiny:connected', restorePrimarySymbol);
         document.addEventListener('DOMContentLoaded', function() {
           const picker = document.getElementById('language');
           if (picker) translateStaticText(picker.value);
+          setTimeout(restorePrimarySymbol, 250);
         });
         """
     ),
@@ -1553,7 +1672,16 @@ app_ui = ui.page_fluid(
                 class_="app-subtitle",
             ),
         ),
-        ui.div(ui.input_select("language", "Language", choices={"en": "English", "zh": "中文"}, selected="en"), class_="language-picker"),
+        ui.div(
+            ui.input_select("language", "Language", choices={"en": "English", "zh": "中文"}, selected=lang),
+            ui.tags.a(
+                "My account" if signed_in else "Email sign in",
+                href=("/account" if signed_in else "/account/login") + f"?lang={lang}",
+                id="site_account_link",
+            ),
+            ui.tags.a("Create account", href=f"/account/register?lang={lang}", id="site_create_account", class_="ms-2") if not signed_in else None,
+            class_="language-picker",
+        ),
         class_="top-shell",
     ),
     ui.output_ui("metrics"),
@@ -1585,7 +1713,7 @@ app_ui = ui.page_fluid(
                             "market_universe",
                             "Market universe",
                             choices=MARKET_UNIVERSE_CHOICES,
-                            selected="broad",
+                            selected="all_us",
                         )
                     ),
                     ui.div(
@@ -1611,7 +1739,7 @@ app_ui = ui.page_fluid(
                     ui.div(ui.input_action_button("refresh", "Refresh data", class_="btn-primary"), ui.input_action_button("refresh_home_intelligence", "Run AI scan", class_="btn-primary"), class_="control-actions"),
                     class_="control-grid",
                 ),
-                ui.p("The AI scans the selected universe plus any symbols you add. The broad universe is a local liquid tradable sample for development; production all-stock scanning will use a live symbol master and scheduled batch scans.", class_="control-help"),
+                ui.p("The background scanner screens the complete listed market first, then applies news, K-lines, technical indicators, ML, and evolution models to dynamic candidates. Added symbols receive priority without narrowing the market.", class_="control-help"),
                 ui.output_ui("symbol_guard_status"),
             ),
             ui.div(
@@ -1620,7 +1748,22 @@ app_ui = ui.page_fluid(
                         ui.card(
                             ui.div(
                                 ui.div(ui.div("Market Summary", class_="big-symbol"), ui.output_ui("home_market_header")),
-                                ui.div(ui.input_action_button("refresh_chart", "Refresh chart", class_="btn-primary")),
+                                ui.div(
+                                    ui.input_selectize(
+                                        "chart_symbol",
+                                        "Chart symbol",
+                                        choices=SYMBOL_SEARCH_CHOICES,
+                                        selected="TSLA",
+                                        options={
+                                            "placeholder": "Type ticker or company name",
+                                            "create": True,
+                                            "persist": False,
+                                            "maxOptions": 80,
+                                        },
+                                    ),
+                                    ui.input_action_button("refresh_chart", "Refresh chart", class_="btn-primary"),
+                                    class_="control-actions",
+                                ),
                                 class_="market-title",
                             ),
                             ui.output_ui("home_market_summary_chart"),
@@ -1632,18 +1775,6 @@ app_ui = ui.page_fluid(
                         ),
                         class_="market-summary-grid",
                     ),
-                    ui.div(
-                        ui.card(ui.h4("AI Market Pulse"), ui.output_ui("home_market_pulse")),
-                        ui.card(
-                            ui.div(
-                                ui.div(ui.h4("AI Paper Trade Ideas"), ui.p("Generated from the current market universe. Simulation only.", class_="section-note")),
-                                ui.input_action_button("generate_home_trade_ideas", "Generate ideas", class_="btn-primary"),
-                                class_="idea-toolbar",
-                            ),
-                            ui.output_ui("home_trade_idea_cards"),
-                        ),
-                        class_="ai-decision-grid",
-                    ),
                 ),
                 ui.card(
                     ui.h4("Hot News"),
@@ -1652,6 +1783,52 @@ app_ui = ui.page_fluid(
                     class_="news-rail",
                 ),
                 class_="home-grid",
+            ),
+            ui.div(ui.h4("AI Market Pulse"), ui.output_ui("home_market_pulse"), class_="home-pulse-band"),
+            ui.div(
+                ui.div(
+                    ui.div(ui.h4("AI Paper Trade Ideas"), ui.p("Customer-specific plan learned from news, K-lines, evolved models, and six AI portfolio strategies. Simulation only.", class_="section-note")),
+                    ui.div(
+                        ui.tags.button(
+                            "Generate ideas",
+                            id="generate_home_trade_ideas_button",
+                            type="button",
+                            class_="btn btn-primary",
+                            onclick=(
+                                "if (document.activeElement) document.activeElement.blur();"
+                                "const button=this; button.disabled=true;"
+                                "setTimeout(function(){"
+                                "if(window.Shiny){Shiny.setInputValue('generate_home_trade_ideas', Date.now(), {priority:'event'});}"
+                                "button.disabled=false;"
+                                "}, 350);"
+                            ),
+                        ),
+                        ui.output_ui("home_apply_paper_plan_button"),
+                        class_="idea-actions",
+                    ),
+                    class_="idea-toolbar",
+                ),
+                ui.div(
+                    ui.input_numeric("client_budget", "Total portfolio budget", value=100000, min=1000, step=1000),
+                    ui.input_select(
+                        "client_risk_profile",
+                        "Risk preference",
+                        choices={"LOW": "Low", "MEDIUM": "Medium", "HIGH": "High"},
+                        selected="MEDIUM",
+                    ),
+                    ui.input_text_area(
+                        "client_holdings",
+                        "Current holdings (blank means zero)",
+                        value="",
+                        placeholder="AAPL:10, TSLA:-3",
+                        rows=2,
+                    ),
+                    class_="client-plan-controls",
+                ),
+                ui.output_ui("home_recommendation_summary"),
+                ui.output_ui("home_apply_paper_plan_status"),
+                ui.output_ui("home_trade_idea_cards"),
+                class_="home-ideas-section",
             ),
             ui.p(
                 "Warning: This app is for research and education only. AI output is not financial advice, may be wrong, and creates no liability for trading losses. Live orders require user review and confirmation.",
@@ -1687,7 +1864,7 @@ app_ui = ui.page_fluid(
                             ),
                             ui.output_ui("portfolio_universe_status"),
                             ui.div(
-                                ui.input_action_button("build_ai_portfolio", "Full AI build & start simulation", class_="btn-primary"),
+                                ui.input_action_button("build_ai_portfolio", "Full AI build & start simulation", class_="btn-primary") if admin else None,
                                 class_="portfolio-action-row",
                             ),
                         ),
@@ -1743,6 +1920,7 @@ app_ui = ui.page_fluid(
         ),
         ui.nav_panel(
             "Manual Paper Trading",
+            *([
             ui.p("Practice realistic long/short paper orders with local simulated capital. No broker order is sent.", class_="section-note"),
             ui.div(
                 ui.card(
@@ -1767,7 +1945,7 @@ app_ui = ui.page_fluid(
                             selected="BUY_TO_OPEN",
                         ),
                         ui.input_numeric("manual_qty", "Quantity", value=1, min=1, max=100000, step=1),
-                        ui.input_numeric("manual_starting_equity", "Starting equity", value=100000, min=2000, step=1000),
+                        ui.input_numeric("manual_starting_equity", "Starting equity", value=100000, min=1000, step=1000),
                         ui.input_select(
                             "manual_margin_type",
                             "Margin profile",
@@ -1811,6 +1989,7 @@ app_ui = ui.page_fluid(
                 ui.card(ui.h4("Manual Trade History"), ui.output_ui("manual_trade_history_table")),
                 col_widths=[6, 6],
             ),
+            ] if signed_in else [ui.output_ui("paper_account_sign_in")]),
         ),
         ui.nav_panel(
             "Technical Signals",
@@ -1871,7 +2050,7 @@ app_ui = ui.page_fluid(
             ui.input_text("tradingview_symbol", "TradingView symbol", value="NASDAQ:TSLA"),
             ui.output_ui("tradingview_full_widget"),
         ),
-        ui.nav_panel(
+        *([ui.nav_panel(
             "Schwab Link",
             ui.output_ui("live_trading_lock_banner"),
             ui.h4("Connection Status"),
@@ -2015,20 +2194,67 @@ app_ui = ui.page_fluid(
                 ui.nav_panel("Provider Status", ui.h4("Market Data"), ui.output_data_frame("market_status"), ui.h4("News"), ui.output_data_frame("news_status")),
                 ui.nav_panel("AI Opportunity Debug", ui.output_data_frame("portfolio_opportunity_table"), ui.output_data_frame("ai_portfolio_summary_table")),
             ),
-        ),
+        )] if admin else []),
         title="AI Market",
         id="main_nav",
         selected="Home",
         navbar_options=ui.navbar_options(bg="#0f172a", theme="dark", underline=True),
     ),
-    title="AI Market Advisor",
-)
+    )
 
 
 def server(input: Inputs, output: Outputs, session: Session):
+    token = session_token(session.http_conn)
+    account = SITE_ACCOUNTS.current(token)
+
+    def current_account():
+        return SITE_ACCOUNTS.current(token) if account else None
+
+    def is_admin() -> bool:
+        active = current_account()
+        return bool(active and active.is_admin)
+
+    def optional_input(name: str, default):
+        try:
+            value = input[name]()
+        except SilentException:
+            return default
+        return default if value is None else value
+
+    def manual_storage():
+        return paper_storage(None if account.is_admin else Path("data/users") / account.id)
+
+    def read_owned_manual_trades():
+        if not current_account():
+            return empty_manual_trades()
+        with manual_storage():
+            return read_manual_trades()
+
+    def update_manual_position_tracker(trades, reset_history=False):
+        REALTIME_PNL_TRACKER.replace_manual_positions(
+            trades, reset_history=reset_history, owner_id=None if account.is_admin else account.id,
+        )
+
+    @reactive.Effect
+    async def _check_account_session():
+        if account:
+            reactive.invalidate_later(15)
+            if not current_account():
+                await session.close()
+
+    @render.ui
+    def paper_account_sign_in():
+        zh = input.language() == "zh"
+        lang = "zh" if zh else "en"
+        return ui.div(
+            ui.tags.a("邮箱登录" if zh else "Email sign in", href=f"/account/login?lang={lang}", class_="btn btn-primary"),
+            ui.tags.a("创建账户" if zh else "Create account", href=f"/account/register?lang={lang}", class_="btn btn-secondary ms-2"),
+            class_="empty-state",
+        )
+
     refresh_tick = reactive.Value(0)
     selected_market_event_tick = reactive.Value(0)
-    initial_data_requested = {"value": True}
+    initial_data_requested = {"value": False}
     realtime_client_id = f"shiny:{uuid4()}"
     selected_market_event_marker = {"value": None}
 
@@ -2039,7 +2265,14 @@ def server(input: Inputs, output: Outputs, session: Session):
     session.on_ended(_cleanup_realtime_session)
 
     def on_main_nav(*names: str) -> bool:
-        return str(input.main_nav() or "Home") in names
+        active = str(input.main_nav() or "Home")
+        if active not in names:
+            return False
+        if active in {"Schwab Link", "Admin / Developer"}:
+            return is_admin()
+        if active == "Manual Paper Trading":
+            return current_account() is not None
+        return True
 
     def on_portfolio_subpage(*names: str) -> bool:
         return on_main_nav("AI Simulated Portfolios") and str(input.portfolio_subpage() or "Build & Live") in names
@@ -2281,9 +2514,21 @@ def server(input: Inputs, output: Outputs, session: Session):
     manual_trade_tick = reactive.Value(0)
     watchlist_agents_frame = reactive.Value(pd.DataFrame())
     watchlist_agents_message = reactive.Value("Market universe scan is ready.")
+    home_opportunities_frame = reactive.Value(pd.DataFrame())
     portfolio_opportunities_frame = reactive.Value(pd.DataFrame())
     portfolio_plan_frame = reactive.Value(pd.DataFrame())
     portfolio_prices = reactive.Value({})
+    client_recommendation_frame = reactive.Value(pd.DataFrame())
+    client_allocation_frame = reactive.Value(pd.DataFrame())
+    strategy_learning_frame = reactive.Value(pd.DataFrame())
+    client_recommendation_signature = reactive.Value("")
+    client_recommendation_message = reactive.Value("Enter a budget and optional holdings, then generate ideas.")
+    client_paper_plan_id = reactive.Value("")
+    client_paper_plan_generated_at = reactive.Value(0.0)
+    client_paper_plan_applied = reactive.Value(False)
+    client_paper_plan_busy = reactive.Value(False)
+    client_paper_plan_status = reactive.Value("")
+    news_intelligence_message = reactive.Value("News intelligence is waiting for a market scan.")
     portfolio_trade_tick = reactive.Value(0)
     portfolio_click_count = reactive.Value(0)
     portfolio_build_busy = reactive.Value(False)
@@ -2305,6 +2550,7 @@ def server(input: Inputs, output: Outputs, session: Session):
     margin_tick = reactive.Value(0)
     margin_message = reactive.Value("Margin simulation is ready.")
     margin_cycle_initialized = {"value": False}
+    initial_manual_trades = read_owned_manual_trades()
     manual_live_tracking_active = reactive.Value(False)
     portfolio_pnl_history: dict[str, list[tuple[float, float]]] = {}
     evolution_registry_frame = reactive.Value(read_registry())
@@ -2319,7 +2565,8 @@ def server(input: Inputs, output: Outputs, session: Session):
     schwab_orders_value = reactive.Value(pd.DataFrame())
 
     REALTIME_PNL_TRACKER.replace_ai_positions(stored_portfolio_trades, reset_history=False)
-    REALTIME_PNL_TRACKER.replace_manual_positions(read_manual_trades(), reset_history=False)
+    if account:
+        update_manual_position_tracker(initial_manual_trades)
 
     @reactive.Effect
     @reactive.event(input.refresh)
@@ -2349,6 +2596,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         interval_selected = str(input.interval() or "hour")
         trade_action_selected = str(input.trade_action() or "BUY")
         order_type_selected = str(input.order_type() or "LIMIT")
+        client_risk_selected = str(input.client_risk_profile() or "MEDIUM")
         ui.update_select(
             "market_universe",
             choices=MARKET_UNIVERSE_CHOICES_ZH if zh else MARKET_UNIVERSE_CHOICES,
@@ -2368,6 +2616,10 @@ def server(input: Inputs, output: Outputs, session: Session):
             options={"placeholder": "搜索股票代码或公司" if zh else "Type ticker or company name"},
         )
         ui.update_selectize(
+            "chart_symbol",
+            options={"placeholder": "搜索股票代码或公司" if zh else "Type ticker or company name"},
+        )
+        ui.update_selectize(
             "custom_symbols",
             options={"placeholder": "搜索股票代码或公司，输入后按回车" if zh else "Type ticker/company, then press Enter"},
         )
@@ -2380,6 +2632,11 @@ def server(input: Inputs, output: Outputs, session: Session):
             "order_type",
             choices={"MARKET": "市价单", "LIMIT": "限价单"} if zh else {"MARKET": "Market", "LIMIT": "Limit"},
             selected=order_type_selected,
+        )
+        ui.update_select(
+            "client_risk_profile",
+            choices={"LOW": "低", "MEDIUM": "中", "HIGH": "高"} if zh else {"LOW": "Low", "MEDIUM": "Medium", "HIGH": "High"},
+            selected=client_risk_selected,
         )
 
     @reactive.Effect
@@ -2394,12 +2651,12 @@ def server(input: Inputs, output: Outputs, session: Session):
     @reactive.Effect
     def _localize_portfolio_builder_choices():
         zh = input.language() == "zh"
-        universe_selected = str(input.portfolio_market_universe() or "all_us")
+        universe_selected = str(optional_input("portfolio_market_universe", "all_us"))
         margin_selected = str(input.portfolio_margin_type() or "REG_T")
-        manual_action_selected = str(input.manual_action() or "BUY_TO_OPEN")
-        manual_margin_selected = str(input.manual_margin_type() or "REG_T")
-        manual_borrow_selected = str(input.manual_borrow_class() or "AUTO")
-        manual_order_selected = str(input.manual_order_type() or "MARKET")
+        manual_action_selected = str(optional_input("manual_action", "BUY_TO_OPEN"))
+        manual_margin_selected = str(optional_input("manual_margin_type", "REG_T"))
+        manual_borrow_selected = str(optional_input("manual_borrow_class", "AUTO"))
+        manual_order_selected = str(optional_input("manual_order_type", "MARKET"))
         ui.update_select(
             "portfolio_market_universe",
             choices=MARKET_UNIVERSE_CHOICES_ZH if zh else MARKET_UNIVERSE_CHOICES,
@@ -2466,6 +2723,41 @@ def server(input: Inputs, output: Outputs, session: Session):
         return normalize_symbol(input.symbol())
 
     @reactive.Calc
+    def chart_symbol() -> str:
+        return normalize_symbol(input.chart_symbol() or input.symbol())
+
+    @reactive.Effect
+    @reactive.event(input.restore_primary_symbol)
+    def _restore_primary_symbol():
+        restored = normalize_symbol(input.restore_primary_symbol())
+        if restored and restored != symbol():
+            ui.update_selectize("symbol", selected=restored, session=session)
+        if restored and restored != chart_symbol():
+            ui.update_selectize("chart_symbol", selected=restored, session=session)
+
+    @reactive.Effect
+    @reactive.event(input.chart_symbol)
+    def _sync_primary_symbol_from_chart_symbol():
+        selected = chart_symbol()
+        if selected and selected != symbol():
+            ui.update_selectize("symbol", selected=selected, session=session)
+
+    @reactive.Effect
+    @reactive.event(input.symbol)
+    def _sync_chart_symbol_from_primary_symbol():
+        selected = symbol()
+        if selected and selected != chart_symbol():
+            ui.update_selectize("chart_symbol", selected=selected, session=session)
+
+    @reactive.Effect
+    def _sync_tradingview_symbol_to_primary():
+        ui.update_text(
+            "tradingview_symbol",
+            value=tradingview_exchange_symbol(chart_symbol()),
+            session=session,
+        )
+
+    @reactive.Calc
     def primary_symbol_error() -> str | None:
         _, error = resolve_symbol(input.symbol())
         return error
@@ -2492,14 +2784,14 @@ def server(input: Inputs, output: Outputs, session: Session):
         return resolve_scan_symbols(universe_key, raw_custom)
 
     def portfolio_scan_symbols() -> list[str]:
-        universe_key = str(input.portfolio_market_universe() or "all_us")
-        raw_custom = input.portfolio_custom_symbols()
+        universe_key = str(optional_input("portfolio_market_universe", "all_us"))
+        raw_custom = optional_input("portfolio_custom_symbols", [])
         return resolve_scan_symbols(universe_key, raw_custom)
 
     def portfolio_full_universe_symbols() -> list[str]:
-        universe_key = str(input.portfolio_market_universe() or "all_us")
+        universe_key = str(optional_input("portfolio_market_universe", "all_us"))
         base_symbols = market_universe_symbols(universe_key)
-        custom_symbols, _ = parse_symbol_list(input.portfolio_custom_symbols(), max_symbols=300) if input.portfolio_custom_symbols() else ([], [])
+        custom_symbols, _ = parse_symbol_list(optional_input("portfolio_custom_symbols", []), max_symbols=300)
         combined = custom_symbols if universe_key == "custom" else custom_symbols + list(base_symbols)
         return list(dict.fromkeys(normalize_symbol(ticker) for ticker in combined if ticker))
 
@@ -2549,9 +2841,9 @@ def server(input: Inputs, output: Outputs, session: Session):
     @reactive.Effect
     def _sync_shared_market_subscriptions():
         reactive.invalidate_later(2)
-        symbols = {"TSLA", "NVDA", "AAPL", "MSFT", "SPY", "QQQ", symbol()}
+        symbols = {"TSLA", "NVDA", "AAPL", "MSFT", "SPY", "QQQ", chart_symbol()}
         symbols.update(watchlist_symbols()[:96])
-        for frame in (read_portfolio_trades(), read_manual_trades()):
+        for frame in (read_portfolio_trades(), read_owned_manual_trades()):
             if not frame.empty and "symbol" in frame.columns:
                 if "status" in frame.columns:
                     frame = frame[frame["status"].fillna("").astype(str).str.upper().eq("OPEN")]
@@ -2562,7 +2854,7 @@ def server(input: Inputs, output: Outputs, session: Session):
     def _bridge_selected_market_events():
         """Invalidate technical calculations only when the selected quote changes."""
         reactive.invalidate_later(0.25)
-        selected = symbol() or "TSLA"
+        selected = chart_symbol() or "TSLA"
         snapshot = MARKET_DATA_HUB.snapshot(selected)
         marker = (snapshot.sequence, snapshot.received_time) if snapshot else None
         if marker != selected_market_event_marker["value"]:
@@ -2577,14 +2869,23 @@ def server(input: Inputs, output: Outputs, session: Session):
         background_scan_tick.get()
         full_count = len(portfolio_full_universe_symbols())
         opportunities = portfolio_opportunities_frame.get()
-        cache_info = scan_cache_status(full_count, float(input.scan_cache_hours() or 48))
+        cache_info = scan_cache_status(full_count, float(optional_input("scan_cache_hours", 48)))
+        screen_info = full_market_screen_status(full_count, 300)
         candidate_count = len(opportunities) if not opportunities.empty else 0
         if zh:
-            text = f"AI 自动覆盖 {full_count:,} 只可交易美股；当前已有 {cache_info['fresh_count']:,} 只最新扫描结果和 {candidate_count:,} 个已排序候选。"
-            note = "点击构建后，AI 会结合指数环境、个股新闻、K 线、技术指标和模型投票自主配置组合。"
+            text = (
+                f"完整市场筛选 {int(screen_info.get('row_count', 0) or 0):,}/{full_count:,} 只；"
+                f"其中 {int(screen_info.get('available_count', 0) or 0):,} 只有可用报价，"
+                f"{cache_info['fresh_count']:,} 只有最新深度分析，当前 {candidate_count:,} 个已排序候选。"
+            )
+            note = "每只股票先经过 Schwab 全市场报价筛选；动态候选再进入新闻、K 线、技术指标、机器学习和进化模型。"
         else:
-            text = f"AI automatically covers {full_count:,} tradable US symbols, with {cache_info['fresh_count']:,} fresh scans and {candidate_count:,} currently ranked candidates."
-            note = "Build combines index context, company news, K-lines, technical signals, and model votes to allocate the portfolio."
+            text = (
+                f"Full-market screen {int(screen_info.get('row_count', 0) or 0):,}/{full_count:,}; "
+                f"{int(screen_info.get('available_count', 0) or 0):,} usable quotes, "
+                f"{cache_info['fresh_count']:,} fresh deep analyses, and {candidate_count:,} ranked candidates."
+            )
+            note = "Every symbol enters the Schwab quote screen first; dynamic candidates then receive news, K-line, technical, ML, and evolution analysis."
         return ui.div(
             ui.span(text),
             ui.span(note, class_="muted"),
@@ -2635,6 +2936,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         background_scan_tick.get()
         full_count = len(portfolio_full_universe_symbols())
         status = scan_cache_status(full_count, float(input.scan_cache_hours() or 48))
+        screen_status = full_market_screen_status(full_count, 300)
         enabled = bool(input.background_scan_enabled())
         state = "RUNNING" if background_scan_busy.get() or bool(status.get("running")) else "ON" if enabled else "PAUSED"
         state_label = {"RUNNING": "运行中", "ON": "已开启", "PAUSED": "已暂停"}.get(state, state) if zh else state
@@ -2652,6 +2954,8 @@ def server(input: Inputs, output: Outputs, session: Session):
             ui.div(
                 ui.div(ui.div("扫描器" if zh else "Scanner", class_="k"), ui.div(state_label, class_="v"), class_="status-pill"),
                 ui.div(ui.div("股票目录" if zh else "Directory", class_="k"), ui.div(f"{full_count:,}", class_="v"), class_="status-pill"),
+                ui.div(ui.div("全市场筛选" if zh else "Market screened", class_="k"), ui.div(f"{int(screen_status.get('row_count', 0) or 0):,}", class_="v"), class_="status-pill"),
+                ui.div(ui.div("可用报价" if zh else "Usable quotes", class_="k"), ui.div(f"{int(screen_status.get('available_count', 0) or 0):,}", class_="v"), class_="status-pill"),
                 ui.div(ui.div("已缓存" if zh else "Cached", class_="k"), ui.div(f"{status['cached_count']:,}", class_="v"), class_="status-pill"),
                 ui.div(ui.div("有效缓存" if zh else "Fresh", class_="k"), ui.div(f"{status['fresh_count']:,}", class_="v"), class_="status-pill"),
                 class_="status-row",
@@ -2659,11 +2963,11 @@ def server(input: Inputs, output: Outputs, session: Session):
             ui.div(scanner_message, class_="portfolio-view"),
             ui.div(
                 (
-                    f"当前进度 {int(status.get('cursor', 0) or 0):,} / {full_count:,}；已完成目录轮次：{int(status.get('cycle', 0) or 0)}。"
-                    "扫描结果会跨重启保留；完整 AI 构建会对所有有效缓存候选排序，而不是只分析热门股票。"
+                    f"深度探索游标 {int(status.get('deep_cursor', 0) or 0):,}；已完成探索轮次：{int(status.get('deep_cycle', 0) or 0)}。"
+                    "所有股票先进入完整报价筛选；事件、流动性领跑者与轮换探索标的再进入深度模型，结果会跨重启保留。"
                     if zh
-                    else f"Cursor {int(status.get('cursor', 0) or 0):,} / {full_count:,}; completed directory cycles: {int(status.get('cycle', 0) or 0)}. "
-                    "The scanner persists results across restarts; Full AI build ranks every fresh cached candidate, not just famous stocks."
+                    else f"Deep exploration cursor {int(status.get('deep_cursor', 0) or 0):,}; completed exploration cycles: {int(status.get('deep_cycle', 0) or 0)}. "
+                    "Every symbol enters the complete quote screen first; event/liquidity leaders and rotating exploration names then receive deep analysis. Results persist across restarts."
                 ),
                 class_="control-help",
             ),
@@ -2674,10 +2978,25 @@ def server(input: Inputs, output: Outputs, session: Session):
         rejected = rejected_custom_symbols()
         primary = symbol()
         universe = watchlist_symbols()
+        universe_key = str(input.market_universe() or "all_us")
+        full_screen = full_market_screen_status(len(market_universe_symbols("all_us")), 300)
         zh = input.language() == "zh"
         items = [
             ui.span(f"主图股票：{primary}" if zh else f"Primary: {primary}", class_="ok"),
-            ui.span(f"扫描范围：{len(universe)} 只股票" if zh else f"Scan universe: {len(universe)} symbols", class_="ok"),
+            ui.span(
+                (
+                    f"全市场筛选：{int(full_screen.get('row_count', 0) or 0):,} 只"
+                    if universe_key == "all_us"
+                    else f"重点查看范围：{len(universe)} 只"
+                )
+                if zh
+                else (
+                    f"Full-market screen: {int(full_screen.get('row_count', 0) or 0):,} symbols"
+                    if universe_key == "all_us"
+                    else f"Focused view: {len(universe)} symbols"
+                ),
+                class_="ok",
+            ),
         ]
         primary_error = primary_symbol_error()
         if primary_error:
@@ -2702,7 +3021,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         if not initial_data_requested["value"]:
             return MarketResult(data=empty_price_frame(), source="Waiting for refresh", interval=str(input.interval()), status=[])
         try:
-            return load_market_data(symbol() or "TSLA", int(input.days() or 420), str(input.interval() or "hour"))
+            return load_market_data(chart_symbol() or "TSLA", int(input.days() or 420), str(input.interval() or "hour"))
         except Exception as exc:
             return MarketResult(
                 data=empty_price_frame(),
@@ -2718,7 +3037,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             return pd.DataFrame(), 0.0, "", "Waiting for refresh", []
         try:
             limit = int(input.news_limit() or 10)
-            result = fetch_multi_source_news(symbol() or "TSLA", max(1, limit // 5))
+            result = fetch_multi_source_news(chart_symbol() or "TSLA", max(1, limit // 5))
             items = result.items[:limit]
             source = "Multi-source news providers"
             status = result.status
@@ -2732,8 +3051,6 @@ def server(input: Inputs, output: Outputs, session: Session):
     @reactive.Calc
     def watchlist_news_data():
         refresh_tick.get()
-        if not initial_data_requested["value"]:
-            return pd.DataFrame(), "Click Refresh data or Run AI scan to load live news."
         rows = []
         statuses = []
 
@@ -2749,7 +3066,13 @@ def server(input: Inputs, output: Outputs, session: Session):
             except Exception as exc:
                 return ticker, [], f"{ticker}: failed - {exc}"
 
-        symbols = watchlist_symbols()
+        symbols = []
+        for ticker in [symbol(), *watchlist_symbols()]:
+            clean = str(ticker or "").upper()
+            if clean and clean not in symbols:
+                symbols.append(clean)
+            if len(symbols) >= 8:
+                break
         with ThreadPoolExecutor(max_workers=min(4, max(1, len(symbols)))) as executor:
             futures = [executor.submit(load_symbol_news, ticker) for ticker in symbols]
             for future in as_completed(futures):
@@ -2761,6 +3084,26 @@ def server(input: Inputs, output: Outputs, session: Session):
             cols = ["symbol", "title", "source", "provider", "published", "latency", "aggregate_symbol_score", "link"]
             frame = frame[[col for col in cols if col in frame.columns]]
         return frame, "; ".join(statuses)
+
+    @reactive.Calc
+    def home_hot_news_data():
+        refresh_tick.get()
+        ticker = chart_symbol() or "TSLA"
+        try:
+            result = fetch_multi_source_news(ticker, max(1, int(input.news_limit() or 10) // 3))
+            _, score, _ = score_news(result.items[:8])
+            rows = [
+                {**item, "symbol": ticker, "aggregate_symbol_score": round(score, 3)}
+                for item in result.items[:8]
+            ]
+            frame = pd.DataFrame(rows)
+            if not frame.empty:
+                cols = ["symbol", "title", "source", "provider", "published", "latency", "aggregate_symbol_score", "link"]
+                frame = frame[[col for col in cols if col in frame.columns]]
+            active_count = sum("active" in row["status"] for row in result.status)
+            return frame, f"{ticker}: {active_count} active sources"
+        except Exception as exc:
+            return pd.DataFrame(), f"{ticker}: failed - {exc}"
 
     @reactive.Calc
     def feature_data():
@@ -2796,10 +3139,18 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     @render.ui
     def metrics():
+        reactive.invalidate_later(1)
         last, prob, label, advice = signal_snapshot()
         zh = input.language() == "zh"
         change_5d = float(last["ret_5d"])
-        close_text = ("暂不可用" if zh else "Unavailable") if pd.isna(last["Close"]) else f"${last['Close']:.2f}"
+        selected_symbol = chart_symbol() or "TSLA"
+        official_close, _ = MARKET_DATA_HUB.reference_close(selected_symbol)
+        close_text = f"${official_close:.2f}" if official_close is not None else ("正在载入" if zh else "Loading")
+        close_hint = (
+            f"{selected_symbol} · Schwab 正式收盘"
+            if zh
+            else f"{selected_symbol} · Schwab official close"
+        )
         label_zh = {
             "Pending": "暂不可用",
             "High": "高风险",
@@ -2816,7 +3167,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         }
         return ui.div(
             ui.div(
-                ui.div(ui.div("最新收盘" if zh else "Last Close", class_="label"), ui.div(close_text, class_="value"), ui.div(symbol(), class_="hint"), class_="metric"),
+                ui.div(ui.div("上一交易日收盘" if zh else "Previous Close", class_="label"), ui.div(close_text, class_="value"), ui.div(close_hint, class_="hint"), class_="metric"),
                 ui.div(ui.div("5日收益" if zh else "5D Return", class_="label"), ui.div(f"{change_5d:.2%}", class_="value"), ui.div("近期动量" if zh else "recent momentum", class_="hint"), class_="metric"),
                 ui.div(ui.div("集成上涨概率" if zh else "Ensemble Up Prob", class_="label"), ui.div(f"{prob:.1%}", class_="value"), ui.div("未来5个交易日" if zh else "next 5 trading days", class_="hint"), class_="metric"),
                 ui.div(ui.div("风险模式" if zh else "Risk Mode", class_="label"), ui.div(label_zh.get(label, label) if zh else label, class_="value"), ui.div(advice_zh.get(advice, advice) if zh else advice, class_="hint"), class_="metric"),
@@ -3150,14 +3501,16 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     def evolution_config() -> EvolutionConfig:
         return EvolutionConfig(
-            horizon_bars=int(input.evolution_horizon()),
-            min_move=float(input.evolution_min_move()),
-            bootstrap_bars=int(input.evolution_bootstrap()),
+            horizon_bars=int(optional_input("evolution_horizon", 5)),
+            min_move=float(optional_input("evolution_min_move", 0.002)),
+            bootstrap_bars=int(optional_input("evolution_bootstrap", 220)),
         )
 
     @reactive.Effect
     @reactive.event(input.run_evolution)
     def _run_evolution():
+        if not is_admin():
+            return
         _, news_score, _, _, _ = news_data()
         _, prob, _, _ = signal_snapshot()
         registry, predictions, current, decision = run_evolution_cycle(
@@ -3236,10 +3589,20 @@ def server(input: Inputs, output: Outputs, session: Session):
                 prices[ticker] = float(market.data.dropna().tail(1)["Close"].iloc[0])
                 try:
                     news_result = fetch_multi_source_news(ticker, 1)
-                    _, news_score, _ = score_news(news_result.items[:5])
+                    scored_news, news_score, news_keywords = score_news(news_result.items[:8])
+                    news_headlines = " || ".join(
+                        str(item.get("title", "")).strip() for item in news_result.items[:8] if str(item.get("title", "")).strip()
+                    )
+                    news_count = len(scored_news)
                 except Exception:
                     news_score = 0.0
+                    news_keywords = ""
+                    news_headlines = ""
+                    news_count = 0
                 features = add_indicators(market.data, news_score)
+                latest_features = features.dropna().tail(1)
+                atr_pct = float(latest_features["atr_pct"].iloc[0]) if not latest_features.empty and "atr_pct" in latest_features else 0.03
+                volatility = float(latest_features["vol_20"].iloc[0]) if not latest_features.empty and "vol_20" in latest_features else 0.0
                 _, _, ensemble = train_models(features)
                 prob = ensemble_probability(ensemble)
                 _, _, _, evolved_decision = run_evolution_cycle(
@@ -3264,6 +3627,11 @@ def server(input: Inputs, output: Outputs, session: Session):
                             "reason": signal.reason,
                             "market_source": market.source,
                             "news_score": round(news_score, 3),
+                            "news_headlines": news_headlines,
+                            "news_keywords": news_keywords,
+                            "news_count": news_count,
+                            "atr_pct": round(atr_pct, 5),
+                            "volatility": round(volatility, 5),
                             "ensemble_probability": round(prob, 3),
                             "evolved_score": round(evolved_score, 4),
                             "evolved_decision": evolved_label,
@@ -3275,14 +3643,44 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     def cached_portfolio_inputs() -> tuple[pd.DataFrame, dict[str, float]]:
         full_universe = portfolio_full_universe_symbols()
-        cache = fresh_scan_cache(float(input.scan_cache_hours() or 48), full_universe)
+        cache = fresh_scan_cache(float(optional_input("scan_cache_hours", 48)), full_universe)
         if cache.empty:
             return pd.DataFrame(), {}
-        prices = {
-            str(row.symbol): float(row.latest_price)
+        screen = read_full_market_screen()
+        screen_lookup = pd.DataFrame()
+        if not screen.empty:
+            allowed = set(full_universe)
+            screen_lookup = screen[
+                screen["symbol"].astype(str).str.upper().isin(allowed)
+                & screen["quote_available"].fillna(False).astype(bool)
+                & pd.to_numeric(screen["price"], errors="coerce").gt(0)
+            ].copy()
+            active_symbols = set(screen_lookup["symbol"].astype(str).str.upper())
+            cache = cache[cache["symbol"].astype(str).str.upper().isin(active_symbols)].copy()
+        screen_prices = {
+            str(row.symbol).upper(): float(row.price)
+            for row in screen_lookup.dropna(subset=["price"]).itertuples(index=False)
+            if float(row.price) > 0
+        }
+        cached_prices = {
+            str(row.symbol).upper(): float(row.latest_price)
             for row in cache.dropna(subset=["latest_price"]).itertuples(index=False)
             if float(row.latest_price) > 0
         }
+        prices = {**cached_prices, **screen_prices}
+        if not screen_lookup.empty:
+            screen_fields = screen_lookup[
+                [
+                    "symbol",
+                    "fast_screen_score",
+                    "fast_direction",
+                    "net_percent_change",
+                    "dollar_volume",
+                    "is_shortable",
+                    "quote_time",
+                ]
+            ].rename(columns={"net_percent_change": "screen_net_percent_change"})
+            cache = cache.merge(screen_fields, on="symbol", how="left")
         opportunity_columns = [
             "symbol",
             "selected_side",
@@ -3297,19 +3695,66 @@ def server(input: Inputs, output: Outputs, session: Session):
             "rationale",
             "news_score",
             "ensemble_probability",
+            "atr_pct",
+            "volatility",
+            "news_headlines",
+            "news_keywords",
+            "news_count",
+            "composite_news_score",
+            "news_analysis_mode",
+            "llm_news_direction",
+            "llm_news_relevance",
+            "llm_news_novelty",
+            "llm_event_risk",
+            "llm_news_confidence",
+            "llm_news_horizon",
+            "llm_news_summary",
         ]
-        return cache[[column for column in opportunity_columns if column in cache.columns]].copy(), prices
+        extra_columns = [
+            "fast_screen_score",
+            "fast_direction",
+            "screen_net_percent_change",
+            "dollar_volume",
+            "is_shortable",
+            "quote_time",
+        ]
+        columns = [column for column in opportunity_columns + extra_columns if column in cache.columns]
+        return cache[columns].sort_values("score", ascending=False).reset_index(drop=True), prices
 
     def launch_background_scan(reason: str) -> None:
+        if not is_admin():
+            return
         process = background_scan_process.get("process")
         if process is not None and process.poll() is None:
             background_scan_busy.set(True)
             background_scan_message.set("A market scan batch is already running in the background.")
             return
         batch_size = max(2, min(100, int(input.background_scan_batch_size() or 12)))
+        pinned = [symbol()]
+        for input_id in ("custom_symbols", "portfolio_custom_symbols"):
+            try:
+                values = getattr(input, input_id)()
+            except Exception:
+                values = []
+            parsed, _ = parse_symbol_list(values, max_symbols=100) if values else ([], [])
+            pinned.extend(parsed)
+        for frame in (read_portfolio_trades(), read_manual_trades()):
+            if frame.empty or "symbol" not in frame.columns:
+                continue
+            if "status" in frame.columns:
+                frame = frame[frame["status"].fillna("").astype(str).str.upper().eq("OPEN")]
+            pinned.extend(frame["symbol"].dropna().astype(str).str.upper().tolist())
+        pinned = list(dict.fromkeys(ticker for ticker in pinned if ticker))[:100]
         creation_flags = subprocess.CREATE_NO_WINDOW if sys.platform.startswith("win") else 0
         process = subprocess.Popen(
-            [sys.executable, "scripts/market_scan_worker.py", "--batch-size", str(batch_size)],
+            [
+                sys.executable,
+                "scripts/market_scan_worker.py",
+                "--batch-size",
+                str(batch_size),
+                "--pinned-symbols",
+                ",".join(pinned),
+            ],
             cwd=str(Path(__file__).resolve().parent),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -3329,10 +3774,17 @@ def server(input: Inputs, output: Outputs, session: Session):
         background_scan_process["process"] = None
         background_scan_busy.set(False)
         background_scan_message.set(str(state.get("last_message") or f"Market scan worker exited with code {process.returncode}."))
+        try:
+            latest_opportunities, _ = cached_portfolio_inputs()
+            home_opportunities_frame.set(latest_opportunities)
+        except Exception:
+            pass
         background_scan_tick.set(background_scan_tick.get() + 1)
 
     @reactive.Effect
     def _background_market_scanner():
+        if not account or not account.is_admin:
+            return
         reactive.invalidate_later(5)
         if not background_scan_initialized["value"]:
             background_scan_initialized["value"] = True
@@ -3356,33 +3808,42 @@ def server(input: Inputs, output: Outputs, session: Session):
     def collect_portfolio_agent_rows():
         return collect_agent_rows_for_symbols(portfolio_scan_symbols())
 
+    def enrich_with_deep_news(opportunities: pd.DataFrame) -> pd.DataFrame:
+        if opportunities.empty:
+            news_intelligence_message.set("News intelligence found no candidates to analyze.")
+            return opportunities
+        llm_signals, status = analyze_news_features_with_gpt(
+            opportunities.sort_values("score", ascending=False).head(16),
+            max_candidates=16,
+        )
+        news_intelligence_message.set(status)
+        return merge_llm_news_signals(opportunities, llm_signals)
+
+    def invalidate_client_recommendation(message: str) -> None:
+        client_recommendation_frame.set(pd.DataFrame())
+        client_allocation_frame.set(pd.DataFrame())
+        strategy_learning_frame.set(pd.DataFrame())
+        client_recommendation_signature.set("")
+        client_recommendation_message.set(message)
+        client_paper_plan_id.set("")
+        client_paper_plan_status.set("")
+
+    def current_client_profile_signature() -> str:
+        budget = round(float(input.client_budget() or 0.0), 2)
+        risk = str(input.client_risk_profile() or "MEDIUM").upper()
+        holdings = re.sub(r"\s+", "", str(input.client_holdings() or "")).upper()
+        return f"{budget:.2f}|{risk}|{holdings}"
+
     def build_current_ai_intelligence(source_label: str) -> None:
-        agent_rows, prices, errors = collect_watchlist_agent_rows()
-        opportunities = score_watchlist_opportunities(agent_rows)
-        plan = build_profile_portfolio_plans(opportunities, prices, portfolio_config())
-        watchlist_agents_frame.set(agent_rows)
-        portfolio_opportunities_frame.set(opportunities)
-        portfolio_plan_frame.set(plan)
-        portfolio_prices.set(prices)
-        max_score = float(opportunities["score"].max()) if not opportunities.empty and "score" in opportunities else 0.0
-        min_score = float(input.portfolio_min_score())
-        if errors:
-            message = f"{source_label} finished with {len(errors)} symbol errors: " + "; ".join(errors[:3])
-        elif plan.empty and not opportunities.empty:
-            message = (
-                f"{source_label} finished for {len(watchlist_symbols())} symbols, but no paper plan was created. "
-                f"Best score {max_score:.2f} is below the current minimum opportunity score {min_score:.2f}. "
-                "Lower the threshold or expand the market universe, then build again."
-            )
-        elif plan.empty:
-            message = (
-                f"{source_label} finished for {len(watchlist_symbols())} symbols, but no actionable candidates were found. "
-                "Try a broader market universe, daily interval, or lower minimum score."
-            )
-        else:
-            message = f"{source_label} finished for {len(watchlist_symbols())} symbols and created {len(plan)} paper order ideas."
-        watchlist_agents_message.set(message)
-        portfolio_manager_message.set(message)
+        launch_background_scan(source_label)
+        opportunities, _ = cached_portfolio_inputs()
+        home_opportunities_frame.set(opportunities)
+        full_count = len(portfolio_full_universe_symbols())
+        screen_info = full_market_screen_status(full_count, 300)
+        watchlist_agents_message.set(
+            f"{source_label}: loaded {len(opportunities)} fresh deep candidates from a complete market screen of "
+            f"{int(screen_info.get('row_count', 0) or 0):,}/{full_count:,} symbols."
+        )
 
     def build_and_apply_full_ai_portfolio(action_label: str) -> None:
         click_no = portfolio_click_count.get() + 1
@@ -3390,17 +3851,33 @@ def server(input: Inputs, output: Outputs, session: Session):
         launch_background_scan("Build-triggered market batch")
         agent_rows = watchlist_agents_frame.get()
         opportunities, prices = cached_portfolio_inputs()
+        home_opportunities_frame.set(opportunities)
+        opportunities = enrich_with_deep_news(opportunities)
         cfg = portfolio_config()
         plan = build_profile_portfolio_plans(opportunities, prices, cfg)
         watchlist_agents_frame.set(agent_rows)
         portfolio_opportunities_frame.set(opportunities)
         portfolio_plan_frame.set(plan)
         portfolio_prices.set(prices)
+        invalidate_client_recommendation(
+            "The six AI portfolios were rebuilt. Generate customer ideas again so the order plan uses the new allocations."
+        )
         background_scan_tick.set(background_scan_tick.get() + 1)
+        full_count = len(portfolio_full_universe_symbols())
+        screen_info = full_market_screen_status(full_count, 300)
+        if int(screen_info.get("row_count", 0) or 0) < full_count:
+            portfolio_manager_message.set(
+                f"{action_label} click #{click_no}: the complete Schwab market screen is being prepared in the background "
+                f"({int(screen_info.get('row_count', 0) or 0):,}/{full_count:,} symbols currently available). "
+                "No partial-universe portfolio was opened. Build again after the scanner finishes."
+            )
+            portfolio_trade_tick.set(portfolio_trade_tick.get() + 1)
+            return
         session_info = market_session_status()
         if session_info["state"] != "Regular open":
             portfolio_manager_message.set(
-                f"{action_label} click #{click_no}: refreshed analysis across {len(opportunities)} fresh cached symbols and produced "
+                f"{action_label} click #{click_no}: screened all {full_count:,} listed symbols, refreshed analysis across "
+                f"{len(opportunities)} dynamic deep candidates, and produced "
                 f"{len(plan)} allocation targets. No simulated positions were opened or rebalanced because the regular session is closed. "
                 "Pre-market and after-hours prices and news remain analysis signals for the next regular-session build."
             )
@@ -3441,7 +3918,7 @@ def server(input: Inputs, output: Outputs, session: Session):
         open_count = int((visible_trades["status"].eq("OPEN")).sum()) if not visible_trades.empty and "status" in visible_trades.columns else 0
         portfolio_trade_tick.set(portfolio_trade_tick.get() + 1)
         portfolio_manager_message.set(
-            f"{action_label} click #{click_no}: ranked {len(opportunities)} fresh all-market cache candidates built from news, K-lines, technical indicators, ML ensemble, and evolution votes; started a fresh run with {len(plan)} allocation targets, {open_count} visible AI paper positions, and {len(events)} trade events at {datetime.now().strftime('%H:%M:%S')}. The next market batch continues in the background. Initial P&L is zero by construction; tracking started at {portfolio_run_started.get() or 'current session'}."
+            f"{action_label} click #{click_no}: screened all {full_count:,} listed symbols and ranked {len(opportunities)} dynamic deep candidates built from news, K-lines, technical indicators, ML ensemble, and evolution votes; started a fresh run with {len(plan)} allocation targets, {open_count} visible AI paper positions, and {len(events)} trade events at {datetime.now().strftime('%H:%M:%S')}. The next market batch continues in the background. Initial P&L is zero by construction; tracking started at {portfolio_run_started.get() or 'current session'}."
         )
 
     def popular_price_cards():
@@ -3499,11 +3976,34 @@ def server(input: Inputs, output: Outputs, session: Session):
     def _refresh_chart():
         initial_data_requested["value"] = True
         fetch_stooq.cache_clear()
+        clear_market_data_cache()
+        selected = chart_symbol()
+        if selected and selected != symbol():
+            ui.update_selectize("symbol", selected=selected, session=session)
+        ui.update_text(
+            "tradingview_symbol",
+            value=tradingview_exchange_symbol(selected),
+            session=session,
+        )
         refresh_tick.set(refresh_tick.get() + 1)
 
     @reactive.Effect
     @reactive.event(input.scan_watchlist_agents)
     def _scan_watchlist_agents():
+        if not is_admin():
+            frame, _ = cached_portfolio_inputs()
+            if not frame.empty:
+                frame = frame[frame["symbol"].isin(watchlist_symbols())].copy()
+                frame["action"] = frame["selected_side"]
+                frame["agent"] = frame.get("best_agent", "AI strategy")
+                frame["confidence"] = frame["score"]
+                frame["reason"] = frame.get("rationale", "")
+            watchlist_agents_frame.set(frame)
+            watchlist_agents_message.set(
+                f"已加载 {len(frame)} 个缓存信号。" if input.language() == "zh"
+                else f"Loaded {len(frame)} cached signals."
+            )
+            return
         frame, _, errors = collect_watchlist_agent_rows()
         watchlist_agents_frame.set(frame)
         if errors:
@@ -3598,9 +4098,17 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     @render.ui
     def home_hot_news_table():
-        frame, _ = watchlist_news_data()
+        frame, status_note = home_hot_news_data()
         if frame.empty:
-            return ui.div("暂未返回实时股票新闻。" if input.language() == "zh" else "No live stock news returned yet.", class_="muted")
+            if input.language() == "zh":
+                message = "暂未返回实时股票新闻。"
+                if status_note:
+                    message += f" 状态：{status_note}"
+            else:
+                message = "No live stock news returned yet."
+                if status_note:
+                    message += f" Status: {status_note}"
+            return ui.div(message, class_="muted")
         zh = input.language() == "zh"
         items = []
         for row in frame.head(4).itertuples():
@@ -3627,21 +4135,45 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     @render.ui
     def home_market_header():
+        reactive.invalidate_later(1)
+        zh = input.language() == "zh"
+        selected_symbol = chart_symbol()
+        snapshot = MARKET_DATA_HUB.snapshot(selected_symbol)
+        if snapshot is not None:
+            reference_close = snapshot.official_close
+            if reference_close is None:
+                reference_close, _ = MARKET_DATA_HUB.reference_close(selected_symbol)
+            last = float(snapshot.price)
+            change = last / reference_close - 1 if reference_close else 0.0
+            change_class = "pos" if change >= 0 else "neg"
+            state_text = "实时" if snapshot.state() == "LIVE" else "最新可用快照"
+            if not zh:
+                state_text = "Live" if snapshot.state() == "LIVE" else "Latest available snapshot"
+            source_text = zh_market_source(snapshot.source) if zh else snapshot.source
+            return ui.div(
+                ui.div(selected_symbol, class_="big-symbol"),
+                ui.div(f"${last:,.2f}", class_="big-price"),
+                ui.div(f"{change:+.2%}", class_=f"chg {change_class}"),
+                ui.div(
+                    f"{state_text} · " + (("数据源：" if zh else "Source: ") + source_text),
+                    class_="data-source",
+                ),
+            )
+
         result = market_data()
         df = result.data.dropna(subset=["Close"])
-        zh = input.language() == "zh"
         if len(df) < 2:
             return ui.div(
-                ui.div(symbol(), class_="big-symbol"),
-                ui.div("行情暂不可用" if zh else "Market data unavailable", class_="muted"),
-                ui.div("请在开发者页面检查数据源状态" if zh else "Check provider status in Admin / Developer", class_="data-source"),
+                ui.div(selected_symbol, class_="big-symbol"),
+                ui.div("正在连接 Schwab 行情" if zh else "Connecting to Schwab market data", class_="muted"),
+                ui.div("等待首个共享行情快照" if zh else "Waiting for the first shared quote snapshot", class_="data-source"),
             )
         last = float(df["Close"].iloc[-1])
         prev = float(df["Close"].iloc[-2])
         change = last / prev - 1 if prev else 0.0
         change_class = "pos" if change >= 0 else "neg"
         return ui.div(
-            ui.div(symbol(), class_="big-symbol"),
+            ui.div(selected_symbol, class_="big-symbol"),
             ui.div(f"${last:,.2f}", class_="big-price"),
             ui.div(f"{change:+.2%}", class_=f"chg {change_class}"),
             ui.div(("数据源：" if zh else "Source: ") + (zh_market_source(result.source) if zh else result.source), class_="data-source"),
@@ -3649,11 +4181,12 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     @render.ui
     def home_market_summary_chart():
-        refresh_tick.get()
+        cache_key = refresh_tick.get()
         return tradingview_iframe(
-            tradingview_exchange_symbol(symbol()),
+            tradingview_exchange_symbol(chart_symbol()),
             height=510,
             locale="zh_CN" if input.language() == "zh" else "en",
+            cache_key=cache_key,
         )
 
     @render.ui
@@ -3772,10 +4305,12 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     @render.ui
     def home_tradingview_widget():
+        cache_key = refresh_tick.get()
         return tradingview_iframe(
-            tradingview_exchange_symbol(symbol()),
+            tradingview_exchange_symbol(chart_symbol()),
             height=500,
             locale="zh_CN" if input.language() == "zh" else "en",
+            cache_key=cache_key,
         )
 
     @render.ui
@@ -3786,6 +4321,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             tradingview_exchange_symbol(input.tradingview_symbol()),
             height=720,
             locale="zh_CN" if input.language() == "zh" else "en",
+            cache_key=refresh_tick.get(),
         )
 
     @render.text
@@ -3797,21 +4333,331 @@ def server(input: Inputs, output: Outputs, session: Session):
     @reactive.Effect
     @reactive.event(input.generate_home_trade_ideas)
     def _generate_home_trade_ideas():
-        initial_data_requested["value"] = True
-        build_current_ai_intelligence("AI trade idea generation")
+        if client_paper_plan_busy.get():
+            return
+        client_paper_plan_id.set("")
+        client_paper_plan_applied.set(False)
+        client_paper_plan_status.set("")
+        client_recommendation_message.set("Building customer-specific ideas from news, market signals, and adaptive AI portfolio weights...")
+        try:
+            plan = portfolio_plan_frame.get()
+            if plan.empty or "portfolio" not in plan.columns:
+                cached_opportunities, cached_prices = cached_portfolio_inputs()
+                if not cached_opportunities.empty and cached_prices:
+                    if is_admin():
+                        cached_opportunities = enrich_with_deep_news(cached_opportunities)
+                    plan = build_profile_portfolio_plans(cached_opportunities, cached_prices, portfolio_config())
+                    if not plan.empty:
+                        portfolio_plan_frame.set(plan)
+                        portfolio_opportunities_frame.set(cached_opportunities)
+                        portfolio_prices.set(cached_prices)
+                if plan.empty:
+                    stored = user_visible_ai_trades(read_portfolio_trades())
+                    restored = stored[stored["status"].fillna("").astype(str).str.upper().eq("OPEN")].copy() if not stored.empty and "status" in stored else pd.DataFrame()
+                    if not restored.empty:
+                        plan = restored.copy()
+                        restored_prices = {
+                            str(row.symbol).upper(): float(getattr(row, "current_price", getattr(row, "entry_price", 0.0)) or 0.0)
+                            for row in restored.itertuples(index=False)
+                        }
+                        restored_opportunities = restored.sort_values("created_at").drop_duplicates("symbol", keep="last").copy()
+                        restored_opportunities["selected_side"] = restored_opportunities["side"]
+                        restored_opportunities["best_agent"] = restored_opportunities.get("agent", "Restored AI portfolio")
+                        portfolio_plan_frame.set(plan)
+                        portfolio_opportunities_frame.set(restored_opportunities)
+                        portfolio_prices.set(restored_prices)
+                        news_intelligence_message.set("Fresh market candidates were unavailable, so intelligence was restored from the latest active six-portfolio build.")
+            if plan.empty:
+                raise RuntimeError("No AI portfolio build exists yet. Build the six AI portfolios first, then generate the customer paper plan.")
+            holdings = parse_holdings(input.client_holdings())
+            prices = dict(portfolio_prices.get())
+            if not plan.empty:
+                for row in plan.itertuples(index=False):
+                    ticker = str(getattr(row, "symbol", "")).upper()
+                    entry_price = float(getattr(row, "entry_price", 0.0) or 0.0)
+                    if ticker and entry_price > 0:
+                        prices.setdefault(ticker, entry_price)
+            for ticker in holdings:
+                if float(prices.get(ticker, 0.0) or 0.0) > 0:
+                    continue
+                snapshot = MARKET_DATA_HUB.snapshot(ticker)
+                if snapshot and float(snapshot.price or 0.0) > 0:
+                    prices[ticker] = float(snapshot.price)
+                    continue
+                try:
+                    market = load_market_data(ticker, 30, "daily")
+                    prices[ticker] = float(market.data.dropna().tail(1)["Close"].iloc[0])
+                except Exception:
+                    pass
+            orders, allocations, learned_weights = build_client_trade_recommendations(
+                plan=plan,
+                opportunities=portfolio_opportunities_frame.get(),
+                portfolio_trades=user_visible_ai_trades(read_portfolio_trades()),
+                prices=prices,
+                budget=float(input.client_budget() or 0.0),
+                holdings=holdings,
+                risk_level=str(input.client_risk_profile() or "MEDIUM"),
+            )
+            client_recommendation_frame.set(orders)
+            client_allocation_frame.set(allocations)
+            strategy_learning_frame.set(learned_weights)
+            client_recommendation_signature.set(current_client_profile_signature())
+            client_paper_plan_id.set(uuid4().hex)
+            client_paper_plan_generated_at.set(time.monotonic())
+            actionable = int((orders["quantity"] > 0).sum()) if not orders.empty and "quantity" in orders else 0
+            if allocations.empty:
+                if actionable:
+                    client_recommendation_message.set(
+                        f"No new position met the {str(input.client_risk_profile() or 'MEDIUM').lower()}-risk confidence threshold. "
+                        f"Generated {actionable} close or cover legs to move existing paper holdings outside the qualified target set to zero."
+                    )
+                else:
+                    client_recommendation_message.set(
+                        f"No new position met the {str(input.client_risk_profile() or 'MEDIUM').lower()}-risk confidence threshold. "
+                        "The explicit recommendation is no trade and no leverage until the six-portfolio evidence improves."
+                    )
+            else:
+                client_recommendation_message.set(
+                    f"Generated {actionable} explicit paper order legs from {len(allocations)} target holdings. "
+                    f"{news_intelligence_message.get()} Existing holdings were treated as portfolio quantities; blank means zero."
+                )
+        except Exception as exc:
+            client_recommendation_frame.set(pd.DataFrame())
+            client_allocation_frame.set(pd.DataFrame())
+            client_recommendation_signature.set("")
+            client_recommendation_message.set(f"Customer-specific recommendation could not be generated: {exc}")
+
+    @render.ui
+    def home_recommendation_summary():
+        zh = input.language() == "zh"
+        message = client_recommendation_message.get()
+        news_message = news_intelligence_message.get()
+        orders = client_recommendation_frame.get()
+        allocations = client_allocation_frame.get()
+        learned = strategy_learning_frame.get()
+        generated_signature = client_recommendation_signature.get()
+        if generated_signature and generated_signature != current_client_profile_signature():
+            shown = (
+                "预算、持仓或风险偏好已经变化。请重新点击“生成想法”，系统会重新计算数量、杠杆、止损和止盈。"
+                if zh
+                else "Customer inputs changed. Generate ideas again to recalculate quantities, leverage, stops, and targets."
+            )
+            return ui.div(shown, class_="client-plan-summary")
+        if orders.empty:
+            shown = (
+                "输入投资组合总预算、可选的当前持仓和风险偏好，然后点击“生成想法”。持仓格式示例：AAPL:10, TSLA:-3；负数表示空头。"
+                if zh
+                else "Enter total portfolio budget, optional current holdings, and risk preference, then click Generate ideas. Example: AAPL:10, TSLA:-3; negative quantities are short."
+            )
+            lowered = str(message).lower()
+            if "no new position met" in lowered:
+                shown = (
+                    "当前没有股票通过所选风险等级的置信度门槛。明确建议是暂不开新仓、不使用杠杆，等待六个 AI 组合形成更强的一致证据。"
+                    if zh
+                    else message
+                )
+            elif "changed" in lowered or "rebuilt" in lowered:
+                shown = (
+                    "预算、持仓、风险偏好或六个 AI 组合结果已经变化。请重新点击“生成想法”，系统会重新计算数量、杠杆、止损和止盈。"
+                    if zh
+                    else message
+                )
+            elif "could not" in lowered:
+                shown = zh_dynamic_message(message) if zh else message
+            return ui.div(shown, class_="client-plan-summary")
+        if allocations.empty:
+            shown = (
+                "当前没有新标的通过风险门槛。系统已把不在合格目标集合中的现有模拟持仓列为平仓或回补指令；执行后目标敞口为零。"
+                if zh
+                else message
+            )
+            return ui.div(shown, class_="client-plan-summary")
+        leverage = float(pd.to_numeric(orders.get("recommended_leverage", pd.Series([1.0])), errors="coerce").fillna(1.0).max())
+        gross = float(pd.to_numeric(orders.get("gross_exposure", pd.Series([0.0])), errors="coerce").fillna(0.0).max())
+        learned_count = int((learned["closed_trades"] > 0).sum()) if not learned.empty and "closed_trades" in learned else 0
+        if zh:
+            news_label = "LLM 与关键词 NLP" if "LLM +" in news_message else "关键词 NLP 备用模式"
+            shown = (
+                f"已生成客户专属模拟方案：目标总敞口 {gross:.2f} 倍，建议杠杆 {leverage:.2f} 倍。"
+                f"{learned_count} 个策略已有已平仓学习样本；新闻：{news_label}。"
+            )
+        else:
+            shown = (
+                f"Target exposure {gross:.2f}x · Leverage {leverage:.2f}x · "
+                f"{learned_count} strategies with closed-trade evidence · "
+                f"News: {'LLM + NLP' if 'LLM +' in news_message else 'NLP fallback'}."
+            )
+        if "restored from" in news_message.lower():
+            shown += " 使用历史 AI 组合快照，非当前全市场结果。" if zh else " Historical portfolio snapshot; not a fresh market scan."
+        return ui.div(shown, class_="client-plan-summary")
+
+    @output(suspend_when_hidden=False)
+    @render.ui
+    def home_apply_paper_plan_button():
+        orders = client_recommendation_frame.get()
+        if orders.empty or not client_paper_plan_id.get():
+            return ui.div()
+        actionable = pd.to_numeric(orders.get("quantity", pd.Series(dtype=float)), errors="coerce").fillna(0).gt(0).any()
+        if not actionable:
+            return ui.div()
+        if not current_account():
+            zh = input.language() == "zh"
+            lang = "zh" if zh else "en"
+            return ui.tags.a(
+                "登录后应用方案" if zh else "Sign in to apply",
+                href=f"/account/login?lang={lang}",
+                class_="btn btn-primary",
+            )
+        applied = client_paper_plan_applied.get()
+        busy = client_paper_plan_busy.get()
+        outdated = client_recommendation_signature.get() != current_client_profile_signature()
+        zh = input.language() == "zh"
+        label = ("已应用到模拟账户" if zh else "Applied to paper account") if applied else ("正在核验行情…" if zh else "Checking quotes...") if busy else ("应用到模拟账户" if zh else "Apply to paper account")
+        return ui.input_action_button(
+            "apply_home_paper_plan", label, class_="btn-primary",
+            disabled=applied or busy or outdated,
+        )
+
+    @output(suspend_when_hidden=False)
+    @render.ui
+    def home_apply_paper_plan_status():
+        message = client_paper_plan_status.get()
+        if isinstance(message, tuple):
+            message = message[1] if input.language() == "zh" else message[0]
+        return ui.div(message, class_="paper-apply-status", role="status") if message else ui.div()
+
+    @reactive.Effect
+    @reactive.event(input.apply_home_paper_plan)
+    async def _apply_home_paper_plan():
+        zh = input.language() == "zh"
+
+        def feedback(en: str, cn: str, success: bool = False) -> None:
+            client_paper_plan_status.set((en, cn))
+            title = ("应用成功" if success else "未执行模拟分配") if zh else ("Paper plan applied" if success else "Paper allocation not executed")
+            ui.modal_show(ui.modal(
+                cn if zh else en,
+                title=title,
+                footer=ui.modal_button("关闭" if zh else "Close", class_="btn-primary"),
+                easy_close=True,
+                class_="paper-plan-feedback",
+            ), session=session)
+
+        if client_paper_plan_busy.get():
+            ui.notification_show("正在核验最新报价，请稍候。" if zh else "Validating the latest quotes. Please wait.", duration=4, session=session)
+            return
+        if client_paper_plan_applied.get():
+            feedback("This plan is already saved in your manual paper account; it was not applied again.", "此方案已写入用户模拟账户，没有重复执行。", success=True)
+            return
+        orders = client_recommendation_frame.get().copy()
+        plan_id = client_paper_plan_id.get()
+        signature = client_recommendation_signature.get()
+
+        def blocked(en: str, cn: str) -> None:
+            feedback(en, cn)
+
+        if not current_account():
+            blocked("Sign in to apply ideas to your paper account.", "请登录后将方案应用到你的模拟账户。")
+            return
+        if not plan_id or signature != current_client_profile_signature():
+            blocked("Customer inputs changed. Generate ideas again.", "客户设置已变化，请重新生成想法。")
+            return
+        if time.monotonic() - client_paper_plan_generated_at.get() > 300:
+            blocked("This plan is older than 5 minutes. Generate ideas again.", "方案已超过 5 分钟，请重新生成后再应用。")
+            return
+        if market_session_status()["state"] != "Regular open":
+            blocked("Paper allocation is available only during regular market hours. No positions were changed.", "当前不是美股正常交易时段，未调整模拟持仓。请在开盘后应用方案。")
+            return
+        expected = parse_holdings(input.client_holdings())
+        if manual_paper_holdings(read_owned_manual_trades()) != expected:
+            blocked("Current holdings must match your manual paper account. Update holdings and generate ideas again.", "填写的当前持仓与用户模拟账户不一致，请按模拟账户持仓重新生成方案。")
+            return
+        client_paper_plan_busy.set(True)
+        committed_count = 0
+        try:
+            symbols = sorted(set(orders.loc[orders["quantity"].gt(0), "symbol"].astype(str)) | set(expected))
+            prices = await asyncio.to_thread(schwab_realtime_quotes, symbols, 3.0)
+            if not current_account():
+                blocked("Your session ended. Sign in again to apply the plan.", "登录已失效，请重新登录后应用方案。")
+                return
+            if signature != current_client_profile_signature() or plan_id != client_paper_plan_id.get():
+                blocked("The plan changed during quote validation. Generate ideas again.", "核验行情期间方案发生变化，请重新生成。")
+                return
+            if market_session_status()["state"] != "Regular open":
+                blocked("The regular session ended. No positions were changed.", "美股正常交易时段已结束，未调整模拟持仓。")
+                return
+            if any(symbol not in prices for symbol in symbols):
+                blocked("Fresh Schwab quotes are unavailable. Reauthorize Schwab if needed; no paper orders were filled.", "无法取得全部股票的 Schwab 实时报价，请检查或重新授权 Schwab；没有成交任何模拟订单。")
+                return
+            leverage = float(pd.to_numeric(orders["recommended_leverage"], errors="coerce").max())
+            with manual_storage():
+                stored = read_manual_trades()
+                existing_config = manual_margin_config()
+                accounts = read_margin_accounts()
+                account_rows = accounts[accounts["account_id"].eq("Manual Paper Account")] if not accounts.empty else accounts
+                starting_equity = float(account_rows.iloc[-1]["starting_equity"]) if not stored.empty and not account_rows.empty else existing_config.starting_equity
+                config = margin_config_from_inputs(
+                    float(input.client_budget()) if stored.empty else starting_equity,
+                    "REG_T" if stored.empty else existing_config.account_type,
+                    leverage,
+                )
+                updated, count = apply_recommended_paper_plan(orders, prices, config, plan_id, expected)
+            committed_count = count
+            client_paper_plan_applied.set(True)
+            manual_live_tracking_active.set(True)
+            update_manual_position_tracker(updated, reset_history=stored.empty)
+            manual_trade_tick.set(manual_trade_tick.get() + 1)
+            margin_tick.set(margin_tick.get() + 1)
+            ui.update_numeric("manual_starting_equity", value=config.starting_equity, session=session)
+            ui.update_select("manual_margin_type", selected=config.account_type, session=session)
+            ui.update_numeric("manual_max_leverage", value=config.max_leverage, session=session)
+            message = f"已应用 {count} 条 AI 模拟订单。仅调整本地用户模拟账户，未发送到 Schwab。" if zh else f"Applied {count} AI paper order legs to your manual paper account. No Schwab orders were sent."
+            manual_trade_message.set(message)
+            ui.update_navs("main_nav", selected="Manual Paper Trading", session=session)
+            feedback(
+                f"Applied {count} AI paper order legs to your manual paper account. No Schwab orders were sent.",
+                f"已应用 {count} 条 AI 模拟订单。仅调整本地用户模拟账户，未发送到 Schwab。",
+                success=True,
+            )
+        except ValueError as exc:
+            if committed_count:
+                feedback(f"{committed_count} paper order legs were saved, but the account display could not refresh. Open Manual Paper Trading to check the records; do not apply again.", f"{committed_count} 条模拟订单已保存，但账户显示刷新失败。请打开用户模拟交易查看记录，不要重复应用。", success=True)
+                return
+            reason = str(exc)
+            if zh:
+                if "2%" in reason or "bracket" in reason:
+                    reason = "最新价格已偏离方案参考价或止盈止损范围，请重新生成方案。"
+                elif "holdings" in reason:
+                    reason = "模拟账户持仓发生变化，请填写最新持仓并重新生成。"
+                elif "already" in reason:
+                    reason = "此方案已经应用，不能重复执行。"
+                else:
+                    reason = "整批订单未通过数量、仓位或保证金校验，未写入任何模拟订单。"
+            blocked(f"Paper allocation blocked: {reason}", f"模拟分配已阻止：{reason}")
+        except Exception:
+            if committed_count:
+                feedback(f"{committed_count} paper order legs were saved, but the account display could not refresh. Open Manual Paper Trading to check the records; do not apply again.", f"{committed_count} 条模拟订单已保存，但账户显示刷新失败。请打开用户模拟交易查看记录，不要重复应用。", success=True)
+            else:
+                blocked("Paper allocation failed. Check the manual account before retrying.", "模拟分配失败，请检查用户模拟账户状态后再重试。")
+        finally:
+            client_paper_plan_busy.set(False)
 
     @render.ui
     def home_market_pulse():
         zh = input.language() == "zh"
-        opportunities = portfolio_opportunities_frame.get()
+        opportunities = home_opportunities_frame.get()
         notable = notable_data_frame()
-        universe = watchlist_symbols()
+        full_count = len(portfolio_full_universe_symbols())
+        screen_info = full_market_screen_status(full_count, 300)
+        screened_count = int(screen_info.get("row_count", 0) or 0)
+        available_count = int(screen_info.get("available_count", 0) or 0)
         if opportunities.empty and notable.empty:
             return ui.div(
                 ui.div("尚未生成 AI 扫描结果。" if zh else "No AI scan has been generated yet.", class_="empty-state"),
                 ui.div(
-                    ui.div(ui.span("扫描范围" if zh else "Universe"), ui.strong(f"{len(universe)} {'只股票' if zh else 'symbols'}"), class_="pulse-row"),
-                    ui.div(ui.span("下一步" if zh else "Next step"), ui.strong("生成想法" if zh else "Generate ideas"), class_="pulse-row"),
+                    ui.div(ui.span("上市目录" if zh else "Listed directory"), ui.strong(f"{full_count:,}"), class_="pulse-row"),
+                    ui.div(ui.span("已完成筛选" if zh else "Screened"), ui.strong(f"{screened_count:,}"), class_="pulse-row"),
+                    ui.div(ui.span("可用报价" if zh else "Usable quotes"), ui.strong(f"{available_count:,}"), class_="pulse-row"),
+                    ui.div(ui.span("下一步" if zh else "Next step"), ui.strong("运行 AI 扫描" if zh else "Run AI scan"), class_="pulse-row"),
                     class_="pulse-stack",
                 ),
             )
@@ -3822,7 +4668,9 @@ def server(input: Inputs, output: Outputs, session: Session):
         top_symbol = "Pending" if opportunities.empty else str(opportunities.head(1)["symbol"].iloc[0])
         return ui.div(
             ui.div(
-                ui.div(ui.span("扫描范围" if zh else "Universe"), ui.strong(f"{len(universe)} {'只股票' if zh else 'symbols'}"), class_="pulse-row"),
+                ui.div(ui.span("上市目录" if zh else "Listed directory"), ui.strong(f"{full_count:,}"), class_="pulse-row"),
+                ui.div(ui.span("已完成筛选" if zh else "Screened"), ui.strong(f"{screened_count:,}"), class_="pulse-row"),
+                ui.div(ui.span("深度候选" if zh else "Deep candidates"), ui.strong(str(len(opportunities))), class_="pulse-row"),
                 ui.div(ui.span("做多候选" if zh else "Long candidates"), ui.strong(str(long_count)), class_="pulse-row"),
                 ui.div(ui.span("做空候选" if zh else "Short candidates"), ui.strong(str(short_count)), class_="pulse-row"),
                 ui.div(ui.span("平均分数" if zh else "Average score"), ui.strong(f"{avg_score:.2f}"), class_="pulse-row"),
@@ -3836,38 +4684,109 @@ def server(input: Inputs, output: Outputs, session: Session):
     @render.ui
     def home_trade_idea_cards():
         zh = input.language() == "zh"
-        ideas = build_near_term_order_ideas(portfolio_plan_frame.get(), portfolio_opportunities_frame.get())
-        if ideas.empty or "message" in ideas.columns:
+
+        def price_label(value) -> str:
+            if pd.isna(value) or float(value) <= 0:
+                return "--"
+            price = float(value)
+            return f"${price:,.2f}" if price >= 1 else "$" + f"{price:.8f}".rstrip("0")
+
+        ideas = client_recommendation_frame.get()
+        generated_signature = client_recommendation_signature.get()
+        if generated_signature and generated_signature != current_client_profile_signature():
             return ui.div(
-                "点击“生成想法”扫描当前市场范围，并生成近期模拟交易想法。" if zh else "Click Generate ideas to scan the current market universe and build near-term paper trade ideas.",
+                "客户设置已经变化，请重新生成模拟交易方案。"
+                if zh
+                else "Customer inputs changed. Generate the paper order plan again.",
+                class_="empty-state",
+            )
+        if ideas.empty or "message" in ideas.columns:
+            message = client_recommendation_message.get()
+            lowered = str(message).lower()
+            if "no new position met" in lowered:
+                empty_copy = (
+                    "当前没有股票通过所选风险门槛：不开新仓，也不使用杠杆。市场条件或六组合证据变化后再重新生成。"
+                    if zh
+                    else message
+                )
+            elif "changed" in lowered or "rebuilt" in lowered:
+                empty_copy = (
+                    "客户设置或六个 AI 组合已经变化，请重新生成模拟交易方案。"
+                    if zh
+                    else message
+                )
+            else:
+                empty_copy = "点击“生成想法”，根据六个 AI 组合生成客户专属模拟订单。" if zh else "Click Generate ideas to build a customer-specific paper order plan from the six AI portfolios."
+            return ui.div(
+                empty_copy,
                 class_="empty-state",
             )
         cards = []
-        for row in ideas.head(6).itertuples(index=False):
-            action = str(getattr(row, "ai_recommended_action", "Hold"))
-            side_class = "badge short" if "Short" in action else "badge"
-            shown_action = zh_action(action) if zh else action
-            order_style = str(getattr(row, "suggested_order_style", ""))
-            role = str(getattr(row, "portfolio_role", ""))
-            risk_note = str(getattr(row, "risk_note", ""))
-            reason = str(getattr(row, "reason", ""))
+        action_labels_zh = {
+            "BUY_TO_OPEN": "买入并建立/增加多头",
+            "SELL_TO_REDUCE": "卖出并减少多头",
+            "SELL_TO_CLOSE": "卖出并平掉多头",
+            "SELL_SHORT": "卖空并建立/增加空头",
+            "BUY_TO_COVER": "买入并回补空头",
+            "HOLD": "持有，无需调仓",
+            "REVIEW_NO_FRESH_PRICE": "缺少最新价格，暂不调整",
+        }
+        for row in ideas.itertuples(index=False):
+            action = str(getattr(row, "action", "HOLD"))
+            side_class = "badge short" if action in {"SELL_SHORT", "SELL_TO_CLOSE", "SELL_TO_REDUCE"} else "badge"
+            shown_action = action_labels_zh.get(action, action) if zh else action.replace("_", " ").title()
+            quantity = int(getattr(row, "quantity", 0) or 0)
+            current_quantity = int(getattr(row, "current_quantity", 0) or 0)
+            target_quantity = int(getattr(row, "target_quantity", 0) or 0)
+            stop_loss = getattr(row, "stop_loss", np.nan)
+            take_profit = getattr(row, "take_profit", np.nan)
+            stop_text = price_label(stop_loss)
+            take_text = price_label(take_profit)
+            portfolios = str(getattr(row, "supporting_portfolios", "") or "")
+            portfolio_names = [name.strip() for name in portfolios.split(";") if name.strip()]
+            news_mode = str(getattr(row, "news_analysis_mode", "") or "lexical NLP fallback")
+            explanation = str(getattr(row, "explanation", "") or "")
+            if zh:
+                support_count = len(portfolio_names)
+                consensus = float(getattr(row, "portfolio_consensus", 0) or 0)
+                news_score = float(getattr(row, "news_score", 0) or 0)
+                contextual_samples = int(getattr(row, "contextual_learning_samples", 0) or 0)
+                if portfolios:
+                    explanation = (
+                        f"{support_count} 个 AI 组合支持这个方向；历史表现加权后的一致度为 {consensus:.0%}，"
+                        f"新闻影响分为 {news_score:+.2f}。相似市场环境下已有 {contextual_samples} 条已平仓学习样本。"
+                    )
+                else:
+                    explanation = "该持仓不在新的合格目标组合中，因此模拟方案建议把仓位降至零。"
             cards.append(
                 ui.div(
                     ui.div(
                         ui.div(
                             ui.div(str(getattr(row, "symbol", "")), class_="symbol"),
-                            ui.div(shown_action, class_="action"),
+                            ui.div(f"{shown_action} {quantity}" if quantity else shown_action, class_="action"),
                         ),
-                        ui.div(f"{float(getattr(row, 'confidence_score', 0) or 0):.0%}", class_=side_class),
+                        ui.div(f"{float(getattr(row, 'confidence', 0) or 0):.0%}", class_=side_class),
                         class_="top",
                     ),
                     ui.div(
-                        ui.div("订单类型" if zh else "Order style", ui.tags.strong(zh_order_style(order_style) if zh else order_style)),
-                        ui.div("组合角色" if zh else "Portfolio role", ui.tags.strong(zh_portfolio_role(role) if zh else role)),
+                        ui.div("当前 → 目标" if zh else "Current → target", ui.tags.strong(f"{current_quantity} → {target_quantity}")),
+                        ui.div("参考价格" if zh else "Reference price", ui.tags.strong(price_label(getattr(row, "reference_price", 0) or 0))),
+                        ui.div("止损" if zh else "Stop loss", ui.tags.strong(stop_text)),
+                        ui.div("止盈" if zh else "Take profit", ui.tags.strong(take_text)),
+                        ui.div("建议杠杆" if zh else "Leverage", ui.tags.strong(f"{float(getattr(row, 'recommended_leverage', 1) or 1):.2f}x")),
+                        ui.div("目标权重" if zh else "Target weight", ui.tags.strong(f"{float(getattr(row, 'target_weight', 0) or 0):.1%}")),
                         class_="meta",
                     ),
-                    ui.div(zh_risk_note(risk_note) if zh else risk_note, class_="risk"),
-                    ui.div(zh_reason(reason) if zh else reason, class_="reason"),
+                    ui.div(
+                        (
+                            f"组合支持：{'、'.join(zh_portfolio_name(name) for name in portfolio_names) if portfolios else '目标退出'}"
+                            if zh
+                            else f"Portfolio support: {portfolios or 'allocation exit'}"
+                        ),
+                        class_="portfolio-proof",
+                    ),
+                    ui.div((f"新闻模式：{'LLM + 关键词 NLP' if 'LLM +' in news_mode else '关键词 NLP 备用模式'}" if zh else f"News mode: {news_mode}"), class_="news-meta"),
+                    ui.div(zh_dynamic_message(explanation) if zh else explanation, class_="reason"),
                     class_="idea-card",
                 )
             )
@@ -3938,6 +4857,8 @@ def server(input: Inputs, output: Outputs, session: Session):
     @reactive.Effect
     @reactive.event(input.build_ai_portfolio)
     def _build_ai_portfolio():
+        if not is_admin():
+            return
         session_info = market_session_status()
         if session_info["state"] != "Regular open":
             message = (
@@ -4180,8 +5101,8 @@ def server(input: Inputs, output: Outputs, session: Session):
         if not margin_cycle_initialized["value"]:
             margin_cycle_initialized["value"] = True
             return
-        ai_active = portfolio_live_tracking_active.get()
-        manual_active = manual_live_tracking_active.get()
+        ai_active = portfolio_live_tracking_active.get() and is_admin()
+        manual_active = manual_live_tracking_active.get() and current_account()
         if not ai_active and not manual_active:
             return
 
@@ -4199,17 +5120,18 @@ def server(input: Inputs, output: Outputs, session: Session):
                 with reactive.isolate():
                     portfolio_trade_tick.set(portfolio_trade_tick.get() + 1)
 
-        manual_trades = read_manual_trades() if manual_active else pd.DataFrame()
+        manual_trades = read_owned_manual_trades() if manual_active else pd.DataFrame()
         if manual_active and not manual_trades.empty:
             manual_config = manual_margin_config()
-            ensure_margin_account("Manual Paper Account", manual_config)
             open_symbols = manual_trades.loc[manual_trades["status"].eq("OPEN"), "symbol"].dropna().astype(str).unique().tolist()
             manual_prices = schwab_realtime_quotes(open_symbols)
             manual_trades = mark_manual_to_market(manual_trades, manual_prices)
             manual_configs = {"Manual Paper Account": manual_config}
-            accrue_margin_costs(manual_trades, manual_configs, "account")
-            manual_trades, liquidation_events = enforce_margin_calls(manual_trades, manual_configs, "account")
-            save_manual_trades(manual_trades)
+            with manual_storage():
+                ensure_margin_account("Manual Paper Account", manual_config)
+                accrue_margin_costs(manual_trades, manual_configs, "account")
+                manual_trades, liquidation_events = enforce_margin_calls(manual_trades, manual_configs, "account")
+                save_manual_trades(manual_trades)
             if liquidation_events:
                 manual_trade_message.set(f"Margin call: {len(liquidation_events)} manual paper positions were automatically liquidated.")
             with reactive.isolate():
@@ -4576,6 +5498,8 @@ def server(input: Inputs, output: Outputs, session: Session):
     @reactive.Effect
     @reactive.event(input.manual_submit_order)
     def _manual_submit_order():
+        if not current_account():
+            return
         manual_live_tracking_active.set(True)
         ticker = normalize_symbol(input.manual_symbol())
         execution_price = float(input.manual_limit_price() or 0)
@@ -4588,19 +5512,20 @@ def server(input: Inputs, output: Outputs, session: Session):
                 manual_trade_message.set(f"Paper order blocked: {exc}")
                 return
         try:
-            _, message = apply_manual_paper_order(
-                symbol=ticker,
-                action=input.manual_action(),
-                quantity=int(input.manual_qty()),
-                execution_price=execution_price,
-                order_type=input.manual_order_type(),
-                note="User manual paper order",
-                margin_config=manual_margin_config(),
-                borrow_class=str(input.manual_borrow_class() or "AUTO"),
-            )
+            with manual_storage():
+                trades, message = apply_manual_paper_order(
+                    symbol=ticker,
+                    action=input.manual_action(),
+                    quantity=int(input.manual_qty()),
+                    execution_price=execution_price,
+                    order_type=input.manual_order_type(),
+                    note="User manual paper order",
+                    margin_config=manual_margin_config(),
+                    borrow_class=str(input.manual_borrow_class() or "AUTO"),
+                )
             manual_trade_message.set(message)
             manual_trade_tick.set(manual_trade_tick.get() + 1)
-            REALTIME_PNL_TRACKER.replace_manual_positions(read_manual_trades(), reset_history=False)
+            update_manual_position_tracker(trades)
         except Exception as exc:
             manual_trade_message.set(f"Paper order failed: {exc}")
 
@@ -4608,7 +5533,7 @@ def server(input: Inputs, output: Outputs, session: Session):
     def manual_trades_marked():
         reactive.invalidate_later(0.5)
         manual_trade_tick.get()
-        trades = read_manual_trades()
+        trades = read_owned_manual_trades()
         if trades.empty:
             return trades
         if not manual_live_tracking_active.get():
@@ -4621,10 +5546,13 @@ def server(input: Inputs, output: Outputs, session: Session):
     @reactive.Effect
     @reactive.event(input.manual_reset_account)
     def _manual_reset_account():
+        if not current_account():
+            return
         manual_live_tracking_active.set(False)
-        save_manual_trades(empty_manual_trades())
-        REALTIME_PNL_TRACKER.replace_manual_positions(empty_manual_trades(), reset_history=True)
-        reset_margin_accounts(["Manual Paper Account"], manual_margin_config())
+        with manual_storage():
+            save_manual_trades(empty_manual_trades())
+            reset_margin_accounts(["Manual Paper Account"], manual_margin_config())
+        update_manual_position_tracker(empty_manual_trades(), reset_history=True)
         manual_trade_message.set("Manual paper account was reset. Equity, fees, positions, and P&L now start from zero activity.")
         manual_trade_tick.set(manual_trade_tick.get() + 1)
         margin_tick.set(margin_tick.get() + 1)
@@ -4687,8 +5615,9 @@ def server(input: Inputs, output: Outputs, session: Session):
         margin_tick.get()
         trades = manual_trades_marked()
         config = manual_margin_config()
-        account = ensure_margin_account("Manual Paper Account", config)
-        snapshot = margin_snapshot(trades, account, config, "Manual Paper Account", "account")
+        with manual_storage():
+            margin_account = ensure_margin_account("Manual Paper Account", config)
+            snapshot = margin_snapshot(trades, margin_account, config, "Manual Paper Account", "account")
         zh = input.language() == "zh"
         return ui.div(
             ui.div(
@@ -4742,7 +5671,18 @@ def server(input: Inputs, output: Outputs, session: Session):
                         ui.div(ui.div("未实现盈亏" if zh else "Unrealized", class_="k"), ui.div(money_value(row.unrealized_pnl), class_="v"), class_="portfolio-stat"),
                         class_="portfolio-stat-grid",
                     ),
-                    ui.div(zh_dynamic_message(getattr(row, "note", "")) if zh else str(getattr(row, "note", "")), class_="portfolio-view"),
+                    ui.div(
+                        ("来源：AI 推荐方案" if zh else "Source: AI recommendation")
+                        if pd.notna(getattr(row, "ai_plan_id", np.nan))
+                        else zh_dynamic_message(getattr(row, "note", "")) if zh else str(getattr(row, "note", "")),
+                        class_="portfolio-view",
+                    ),
+                    ui.div(
+                        (f"AI 建议止损 {money_value(getattr(row, 'ai_stop_loss', np.nan))} · 止盈 {money_value(getattr(row, 'ai_take_profit', np.nan))}（未自动挂单）"
+                         if zh else f"AI stop {money_value(getattr(row, 'ai_stop_loss', np.nan))} · Target {money_value(getattr(row, 'ai_take_profit', np.nan))} (not automatic orders)")
+                        if pd.notna(getattr(row, "ai_plan_id", np.nan)) else "",
+                        class_="news-meta",
+                    ),
                     class_="plan-card",
                 )
             )
@@ -5030,6 +5970,10 @@ def server(input: Inputs, output: Outputs, session: Session):
     @reactive.Effect
     @reactive.event(input.run_gpt_market_analysis)
     def _run_gpt_market_analysis():
+        if not current_account():
+            zh = input.language() == "zh"
+            ui.notification_show("请登录后使用 GPT 分析。" if zh else "Sign in to run GPT analysis.", type="warning", session=session)
+            return
         news_frame, _ = watchlist_news_data()
         gpt_market_message.set(
             analyze_market_with_gpt(
@@ -5049,6 +5993,7 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     @render.data_frame
     def market_status():
+        req(is_admin())
         frame = status_frame(market_data().status)
         frame = pd.concat([frame, pd.DataFrame([schwab_trading_status()])], ignore_index=True)
         return localized_data_grid(frame, height="300px")
@@ -5124,6 +6069,8 @@ def server(input: Inputs, output: Outputs, session: Session):
     @reactive.Effect
     @reactive.event(input.generate_order)
     def _generate_order():
+        if not is_admin():
+            return
         last, prob, label, _ = signal_snapshot()
         last_price = float(last["Close"])
         limit_price = float(input.limit_price()) if float(input.limit_price()) > 0 else None
@@ -5151,6 +6098,8 @@ def server(input: Inputs, output: Outputs, session: Session):
     @reactive.Effect
     @reactive.event(input.submit_order)
     def _submit_order():
+        if not is_admin():
+            return
         draft = current_draft.get()
         if draft is None:
             order_message.set("No draft to submit. Generate an order draft first.")
@@ -5258,6 +6207,8 @@ def server(input: Inputs, output: Outputs, session: Session):
     @reactive.Effect
     @reactive.event(input.run_ai_paper)
     def _run_ai_paper():
+        if not is_admin():
+            return
         trades, events = run_ai_paper_cycle(
             symbol=symbol(),
             features=feature_data(),
@@ -5275,6 +6226,8 @@ def server(input: Inputs, output: Outputs, session: Session):
     @reactive.Effect
     @reactive.event(input.run_watchlist_paper)
     def _run_watchlist_paper():
+        if not is_admin():
+            return
         event_count = 0
         errors = []
         for ticker in watchlist_symbols():
@@ -5399,6 +6352,8 @@ def server(input: Inputs, output: Outputs, session: Session):
     @reactive.Effect
     @reactive.event(input.refresh_schwab_account)
     def _refresh_schwab_account():
+        if not is_admin():
+            return
         try:
             schwab_account_numbers_frame.set(fetch_account_numbers())
             schwab_account_summary_value.set(account_summary_frame())
@@ -5494,6 +6449,7 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     @render.data_frame
     def data_health_table():
+        req(is_admin())
         market = market_data()
         _, _, _, _, news_status_rows = news_data()
         last_candle = market.data["Date"].max()
@@ -5539,3 +6495,4 @@ def server(input: Inputs, output: Outputs, session: Session):
 
 
 app = App(app_ui, server)
+attach_account_routes(app)

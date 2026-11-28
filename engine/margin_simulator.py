@@ -7,6 +7,9 @@ from pathlib import Path
 import pandas as pd
 
 
+from engine.paper_storage import paper_path
+
+
 MARGIN_ACCOUNT_FILE = Path("data/paper_margin_accounts.csv")
 MARGIN_EVENT_FILE = Path("data/paper_margin_events.csv")
 
@@ -112,10 +115,11 @@ def _empty_accounts() -> pd.DataFrame:
 
 
 def read_margin_accounts() -> pd.DataFrame:
-    if not MARGIN_ACCOUNT_FILE.exists():
+    path = paper_path(MARGIN_ACCOUNT_FILE)
+    if not path.exists():
         return _empty_accounts()
     try:
-        frame = pd.read_csv(MARGIN_ACCOUNT_FILE)
+        frame = pd.read_csv(path)
     except Exception:
         return _empty_accounts()
     for column in [
@@ -132,8 +136,9 @@ def read_margin_accounts() -> pd.DataFrame:
 
 
 def save_margin_accounts(accounts: pd.DataFrame) -> None:
-    MARGIN_ACCOUNT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    accounts.to_csv(MARGIN_ACCOUNT_FILE, index=False)
+    path = paper_path(MARGIN_ACCOUNT_FILE)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    accounts.to_csv(path, index=False)
 
 
 def reset_margin_accounts(account_ids: list[str], config: MarginConfig) -> pd.DataFrame:
@@ -338,15 +343,16 @@ def accrue_margin_costs(
 def append_margin_events(events: list[dict]) -> None:
     if not events:
         return
-    MARGIN_EVENT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    path = paper_path(MARGIN_EVENT_FILE)
+    path.parent.mkdir(parents=True, exist_ok=True)
     incoming = pd.DataFrame(events)
-    if MARGIN_EVENT_FILE.exists():
+    if path.exists():
         try:
-            current = pd.read_csv(MARGIN_EVENT_FILE)
+            current = pd.read_csv(path)
             incoming = pd.concat([current, incoming], ignore_index=True, sort=False)
         except Exception:
             pass
-    incoming.tail(10_000).to_csv(MARGIN_EVENT_FILE, index=False)
+    incoming.tail(10_000).to_csv(path, index=False)
 
 
 def enforce_margin_calls(

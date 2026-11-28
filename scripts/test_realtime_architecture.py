@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from connectors.realtime_market import MarketDataHub
+from connectors.realtime_market import MarketDataHub, MarketSnapshot
 import engine.realtime_pnl as realtime_pnl_module
 from engine.realtime_pnl import RealtimePnLTracker
 import connectors.schwab_trading as schwab_trading_module
@@ -30,6 +30,59 @@ def test_market_event_snapshots() -> None:
     assert "OLD" not in hub.prices(["OLD"], require_live=True)
 
 
+def test_official_close_survives_incremental_quotes() -> None:
+    hub = MarketDataHub()
+    now_ms = int(time.time() * 1000)
+    first = hub.ingest_event(
+        {
+            "ev": "Q",
+            "sym": "TSLA",
+            "bp": 340.0,
+            "ap": 342.0,
+            "official_close": 327.51,
+            "t": now_ms,
+        },
+        source="Schwab WebSocket",
+    )
+    assert first is not None
+    assert first.official_close == 327.51
+
+    update = hub.ingest_event(
+        {"ev": "T", "sym": "TSLA", "p": 343.0, "t": now_ms + 1},
+        source="Schwab WebSocket",
+    )
+    assert update is not None
+    assert update.price == 343.0
+    assert update.official_close == 327.51
+
+
+def test_reference_close_enriches_without_replacing_live_mark() -> None:
+    hub = MarketDataHub()
+    now = time.time()
+    hub.ingest_event({"ev": "T", "sym": "TSLA", "p": 343.0, "t": int(now * 1000)})
+    hub._schwab_rest_snapshots = lambda _symbols: [
+        MarketSnapshot(
+            symbol="TSLA",
+            price=341.0,
+            bid=340.5,
+            ask=341.5,
+            last_trade=341.0,
+            event_time=now,
+            received_time=now,
+            source="Schwab REST fallback",
+            event_type="SNAPSHOT",
+            official_close=327.51,
+        )
+    ]
+    close, source = hub.reference_close("TSLA")
+    snapshot = hub.snapshot("TSLA")
+    assert close == 327.51
+    assert source == "Schwab REST fallback"
+    assert snapshot is not None
+    assert snapshot.price == 343.0
+    assert snapshot.official_close == 327.51
+
+
 def test_shared_subscription_union() -> None:
     hub = MarketDataHub()
     hub.subscribe("user-a", ["AAPL", "TSLA"])
@@ -50,7 +103,7 @@ def test_schwab_stream_payload() -> None:
                     "service": "LEVELONE_EQUITIES",
                     "timestamp": now_ms,
                     "content": [
-                        {"key": "AAPL", "1": 199.0, "2": 201.0, "3": 200.5, "34": now_ms}
+                        {"key": "AAPL", "1": 199.0, "2": 201.0, "3": 200.5, "15": 198.25, "34": now_ms}
                     ],
                 }
             ]
@@ -60,6 +113,7 @@ def test_schwab_stream_payload() -> None:
     snapshot = hub.snapshot("AAPL", require_live=True)
     assert snapshot is not None
     assert snapshot.price == 200.0
+    assert snapshot.official_close == 198.25
     assert snapshot.source == "Schwab WebSocket"
 
 
@@ -149,6 +203,8 @@ def test_live_order_freshness_guard() -> None:
 
 def main() -> None:
     test_market_event_snapshots()
+    test_official_close_survives_incremental_quotes()
+    test_reference_close_enriches_without_replacing_live_mark()
     test_shared_subscription_union()
     test_schwab_stream_payload()
     test_event_driven_pnl()

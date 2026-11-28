@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from uuid import uuid4
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable
 from zoneinfo import ZoneInfo
 
@@ -55,6 +55,7 @@ class MarketSnapshot:
     received_time: float
     source: str
     event_type: str
+    official_close: float | None = None
     sequence: int | None = None
 
     def age_seconds(self, now: float | None = None) -> float:
@@ -79,6 +80,101 @@ class MarketSnapshot:
             "%Y-%m-%d %H:%M:%S %Z"
         )
         return payload
+
+
+def fetch_schwab_quote_rows(
+    symbols: list[str] | set[str] | tuple[str, ...],
+    batch_size: int = 500,
+) -> tuple[list[dict[str, object]], list[str]]:
+    """Fetch a normalized Schwab quote snapshot for a broad symbol universe.
+
+    Schwab accepts many symbols in one quote request. Keeping this bulk path
+    separate from the per-session market hub lets the background scanner cover
+    the entire listed directory without subscribing every browser to every
+    ticker or blocking the Shiny event loop.
+    """
+    clean_symbols = list(
+        dict.fromkeys(
+            str(symbol or "").strip().upper().replace("-", ".")
+            for symbol in symbols
+            if str(symbol or "").strip()
+        )
+    )
+    if not clean_symbols:
+        return [], []
+    size = max(1, min(500, int(batch_size)))
+    screened_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    rows: dict[str, dict[str, object]] = {
+        symbol: {
+            "symbol": symbol,
+            "quote_available": False,
+            "screen_status": "UNAVAILABLE",
+            "screened_at": screened_at,
+        }
+        for symbol in clean_symbols
+    }
+    errors: list[str] = []
+    for start in range(0, len(clean_symbols), size):
+        batch = clean_symbols[start : start + size]
+        url = "https://api.schwabapi.com/marketdata/v1/quotes?" + urllib.parse.urlencode(
+            {"symbols": ",".join(batch)}
+        )
+        try:
+            payload = schwab_read_json(url, "market")
+        except Exception as exc:
+            errors.append(f"symbols {start + 1}-{start + len(batch)}: {exc}")
+            continue
+        if not isinstance(payload, dict):
+            errors.append(f"symbols {start + 1}-{start + len(batch)}: unexpected response")
+            continue
+        for ticker, item in payload.items():
+            symbol = str(ticker or "").strip().upper()
+            if symbol not in rows or not isinstance(item, dict):
+                continue
+            quote = item.get("quote", {}) if isinstance(item.get("quote"), dict) else {}
+            reference = item.get("reference", {}) if isinstance(item.get("reference"), dict) else {}
+            fundamental = item.get("fundamental", {}) if isinstance(item.get("fundamental"), dict) else {}
+            bid = _positive_float(quote.get("bidPrice"))
+            ask = _positive_float(quote.get("askPrice"))
+            last_trade = _positive_float(quote.get("lastPrice"))
+            mark = _positive_float(quote.get("mark"))
+            close = _positive_float(quote.get("closePrice"))
+            price = mark or last_trade or ((bid + ask) / 2.0 if bid and ask else None) or close
+            volume = _nonnegative_float(quote.get("totalVolume"))
+            avg_volume = _nonnegative_float(fundamental.get("avg10DaysVolume"))
+            net_change_pct = _finite_float(quote.get("netPercentChange"))
+            spread_pct = ((ask - bid) / price) if bid and ask and price else None
+            quote_epoch = _event_epoch_seconds(quote.get("tradeTime") or quote.get("quoteTime"))
+            rows[symbol] = {
+                "symbol": symbol,
+                "quote_available": bool(price),
+                "screen_status": "AVAILABLE" if price else "UNAVAILABLE",
+                "asset_main_type": str(item.get("assetMainType") or ""),
+                "asset_sub_type": str(item.get("assetSubType") or ""),
+                "description": str(reference.get("description") or ""),
+                "exchange": str(reference.get("exchange") or ""),
+                "exchange_name": str(reference.get("exchangeName") or ""),
+                "is_shortable": bool(reference.get("isShortable", False)),
+                "is_hard_to_borrow": bool(reference.get("isHardToBorrow", False)),
+                "price": float(price) if price else None,
+                "close_price": float(close) if close else None,
+                "bid": float(bid) if bid else None,
+                "ask": float(ask) if ask else None,
+                "spread_pct": float(spread_pct) if spread_pct is not None else None,
+                "net_percent_change": float(net_change_pct) if net_change_pct is not None else None,
+                "total_volume": float(volume) if volume is not None else None,
+                "avg_10d_volume": float(avg_volume) if avg_volume is not None else None,
+                "dollar_volume": float(price * volume) if price and volume is not None else None,
+                "quote_time": (
+                    datetime.fromtimestamp(quote_epoch, timezone.utc).isoformat(timespec="seconds")
+                    if quote_epoch
+                    else ""
+                ),
+                "security_status": str(quote.get("securityStatus") or ""),
+                "realtime": bool(item.get("realtime", False)),
+                "screened_at": screened_at,
+            }
+    return list(rows.values()), errors
 
 
 class MarketDataHub:
@@ -109,6 +205,8 @@ class MarketDataHub:
         self._last_stream_failure = ""
         self._fallback_failures = 0
         self._fallback_retry_at = 0.0
+        self._reference_close_checked_at: dict[str, float] = {}
+        self._reference_close_retry_at: dict[str, float] = {}
         self._status = {
             "mode": "idle",
             "connected": False,
@@ -210,6 +308,47 @@ class MarketDataHub:
             if math.isfinite(float(item.price)) and float(item.price) > 0
         }
 
+    def reference_close(self, symbol: str, max_age_seconds: float = 900.0) -> tuple[float | None, str]:
+        """Return the official previous close without replacing the live mark.
+
+        Schwab's incremental stream does not repeat every reference field on
+        every event. A single process-wide REST lookup fills that field and is
+        then shared by every Shiny session.
+        """
+        clean = str(symbol or "").strip().upper()
+        if not clean:
+            return None, ""
+        now = time.monotonic()
+        with self._lock:
+            current = self._snapshots.get(clean)
+            checked_at = self._reference_close_checked_at.get(clean, 0.0)
+            retry_at = self._reference_close_retry_at.get(clean, 0.0)
+            if current and current.official_close is not None and (
+                checked_at <= 0.0 or now - checked_at <= max(30.0, float(max_age_seconds))
+            ):
+                return float(current.official_close), current.source
+            if now < retry_at:
+                return (float(current.official_close), current.source) if current and current.official_close else (None, "")
+            # Reserve the lookup so concurrent sessions do not make duplicate requests.
+            self._reference_close_retry_at[clean] = now + 30.0
+
+        try:
+            rows = self._schwab_rest_snapshots([clean])
+        except Exception:
+            rows = []
+        row = next((item for item in rows if item.symbol == clean and item.official_close is not None), None)
+        if row is None:
+            return None, ""
+
+        with self._lock:
+            current = self._snapshots.get(clean)
+            merged = replace(current, official_close=row.official_close) if current else row
+            self._snapshots[clean] = merged
+            self._version += 1
+            self._reference_close_checked_at[clean] = now
+            self._reference_close_retry_at[clean] = now + max(30.0, float(max_age_seconds))
+        return float(row.official_close), row.source
+
     def wait_for_live(self, symbols: list[str] | set[str] | tuple[str, ...], timeout: float = 3.0) -> dict[str, float]:
         clean = self._normalize_symbols(symbols)
         if not clean:
@@ -238,6 +377,9 @@ class MarketDataHub:
         bid = _positive_float(event.get("bp")) if event_type == "Q" else previous.bid if previous else None
         ask = _positive_float(event.get("ap")) if event_type == "Q" else previous.ask if previous else None
         last_trade = _positive_float(event.get("p")) if event_type == "T" else previous.last_trade if previous else None
+        official_close = _positive_float(event.get("official_close"))
+        if official_close is None and previous:
+            official_close = previous.official_close
         if event_type == "Q" and bid and ask:
             price = (bid + ask) / 2.0
         elif event_type in {"A", "AM"}:
@@ -260,6 +402,7 @@ class MarketDataHub:
             received_time=time.time(),
             source=source,
             event_type=event_type,
+            official_close=official_close,
             sequence=_optional_int(event.get("q")),
         )
         self._record_snapshot(snapshot, stream_event="WebSocket" in source)
@@ -270,7 +413,11 @@ class MarketDataHub:
             previous = self._snapshots.get(snapshot.symbol)
             if previous and previous.sequence and snapshot.sequence and snapshot.sequence < previous.sequence:
                 return
+            if previous and snapshot.official_close is None and previous.official_close is not None:
+                snapshot = replace(snapshot, official_close=previous.official_close)
             self._snapshots[snapshot.symbol] = snapshot
+            if snapshot.official_close is not None:
+                self._reference_close_checked_at.setdefault(snapshot.symbol, time.monotonic())
             self._version += 1
             if stream_event:
                 self._last_stream_event = snapshot.received_time
@@ -527,12 +674,26 @@ class MarketDataHub:
                 bid = _positive_float(item.get("1"))
                 ask = _positive_float(item.get("2"))
                 last = _positive_float(item.get("3")) or _positive_float(item.get("29")) or _positive_float(item.get("33"))
+                official_close = _positive_float(item.get("15"))
                 quote_time = item.get("34")
                 trade_time = item.get("35") or item.get("36")
                 if bid and ask:
-                    event = {"ev": "Q", "sym": symbol, "bp": bid, "ap": ask, "t": quote_time or block_time}
+                    event = {
+                        "ev": "Q",
+                        "sym": symbol,
+                        "bp": bid,
+                        "ap": ask,
+                        "official_close": official_close,
+                        "t": quote_time or block_time,
+                    }
                 elif last:
-                    event = {"ev": "T", "sym": symbol, "p": last, "t": trade_time or block_time}
+                    event = {
+                        "ev": "T",
+                        "sym": symbol,
+                        "p": last,
+                        "official_close": official_close,
+                        "t": trade_time or block_time,
+                    }
                 else:
                     continue
                 if self.ingest_event(event, source="Schwab WebSocket"):
@@ -556,7 +717,7 @@ class MarketDataHub:
                         "SUBS",
                         {
                             "keys": ",".join(sorted(desired)),
-                            "fields": "0,1,2,3,27,28,29,32,33,34,35,36",
+                            "fields": "0,1,2,3,15,27,28,29,32,33,34,35,36",
                         },
                     )
                 elif current:
@@ -686,6 +847,7 @@ class MarketDataHub:
                         received_time=time.time(),
                         source="Massive REST fallback",
                         event_type="SNAPSHOT",
+                        official_close=_positive_float(previous.get("c")),
                     )
                 )
         return results
@@ -720,6 +882,7 @@ class MarketDataHub:
                         received_time=time.time(),
                         source="Schwab REST fallback",
                         event_type="SNAPSHOT",
+                        official_close=_positive_float(quote.get("closePrice")),
                     )
                 )
         return results
@@ -731,6 +894,22 @@ def _positive_float(value: object) -> float | None:
     except (TypeError, ValueError):
         return None
     return number if math.isfinite(number) and number > 0 else None
+
+
+def _nonnegative_float(value: object) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def _finite_float(value: object) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _optional_int(value: object) -> int | None:

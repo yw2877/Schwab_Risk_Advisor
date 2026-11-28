@@ -10,8 +10,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
-from connectors.config import env
+from connectors.config import env, env_file_path
 
 
 TOKEN_URL = "https://api.schwabapi.com/v1/oauth/token"
@@ -64,13 +65,18 @@ def profile_token(profile: str) -> str:
 
 def _atomic_env_write(env_path: Path, content: str) -> None:
     backup_path = env_path.with_name(f"{env_path.name}.oauth-backup")
-    temp_path = env_path.with_name(f".{env_path.name}.{os.getpid()}.tmp")
     shutil.copy2(env_path, backup_path)
+    temp_path = None
     try:
-        temp_path.write_text(content, encoding="utf-8")
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=env_path.parent, prefix=f".{env_path.name}.", delete=False
+        ) as handle:
+            temp_path = Path(handle.name)
+            handle.write(content)
         os.replace(temp_path, env_path)
     finally:
-        temp_path.unlink(missing_ok=True)
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def _cached_refresh_error(profile: str) -> str:
@@ -84,8 +90,8 @@ def _cached_refresh_error(profile: str) -> str:
     return message
 
 
-def update_env_file(values: dict[str, str], path: str | Path = ".env") -> None:
-    env_path = Path(path)
+def update_env_file(values: dict[str, str], path: str | Path | None = None) -> None:
+    env_path = Path(path) if path is not None else env_file_path()
     if not env_path.exists():
         raise RuntimeError(".env not found.")
     lines = env_path.read_text(encoding="utf-8").splitlines()

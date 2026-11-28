@@ -1,6 +1,6 @@
-# Schwab Risk Forecast Lab
+# Schwab Risk Advisor
 
-Python Shiny prototype for SCHW risk forecasting and investment-research signals.
+Python Shiny market-research and paper-trading application using Schwab market/account connectivity.
 
 ## What it includes
 
@@ -16,7 +16,8 @@ Python Shiny prototype for SCHW risk forecasting and investment-research signals
 - Separate app windows for strategy replay, model confidence, data health, event risk, and portfolio risk.
 - Watchlist Agents tab that scans multiple symbols and produces per-agent LONG/SHORT/FLAT style signals.
 - AI Evolution tab that logs predictions, validates them against future K-lines, updates model weights, and marks weak models as watch/retired.
-- AI Portfolio Manager that ranks watchlist opportunities and configures a simulated long/short portfolio.
+- Six AI portfolio strategies that rank the market and maintain distinct simulated long/short allocations.
+- Customer-specific paper order guidance with exact share changes, leverage, stops, targets, budget, current holdings, and risk-preference controls.
 - Schwab Link tab that prepares the account-connection workflow while keeping live access locked.
 
 This is an educational research prototype, not financial advice.
@@ -193,15 +194,30 @@ The portfolio manager is implemented in `engine/ai_portfolio_manager.py`.
 
 It is the top-level simulation layer:
 
-1. Scans the watchlist.
-2. Pulls market data and news for each symbol.
-3. Runs the AI strategy agents for each symbol.
-4. Ranks opportunities across the entire watchlist.
-5. Chooses LONG/SHORT/FLAT candidates.
-6. Builds a simulated portfolio with capital, max-position, gross-exposure, and shorting constraints.
+1. Loads the live US-listed directory and bulk-screens every symbol through Schwab quotes.
+2. Selects dynamic deep-analysis candidates from liquidity, price movement, unusual volume, pinned positions, and rotating exploration. The rotation keeps quiet and non-mainstream stocks in scope.
+3. Pulls K-lines and multi-source news for those candidates, then runs technical indicators, ML models, strategy agents, and the evolution layer.
+4. Persists the complete fast screen and deep-analysis cache independently, so Shiny remains responsive while coverage advances in a background process.
+5. Ranks LONG/SHORT/FLAT opportunities and builds six distinct simulated portfolio strategies.
+6. Applies capital, maximum-position, gross-exposure, leverage, borrow, and shorting constraints.
 7. Applies the plan to a separate paper portfolio in `data/ai_portfolio_trades.csv`.
 
+The fast screen covers every listed symbol in each completed snapshot. Expensive news/K-line/ML analysis is deliberately layered on dynamic candidates instead of retraining thousands of models inside a browser request. Open and user-added symbols are pinned, while a deterministic exploration cursor eventually rotates through the rest of the market.
+
 This is the main credibility loop: AI must prove itself through simulated portfolio performance before any Schwab account connection or live order execution is considered.
+
+## Adaptive customer recommendations
+
+`engine/adaptive_recommendation.py` connects the news, model, portfolio, and customer layers:
+
+1. Multi-source headlines receive lexical NLP features; shortlisted candidates can receive structured LLM direction, relevance, novelty, horizon, and event-risk features.
+2. Those news features alter opportunity scores and the dedicated News-Driven portfolio before allocations are built.
+3. The six AI portfolios vote on each symbol. Only completed paper trades update portfolio reliability weights.
+4. Closed trades retain the news, trend, and volatility regime that existed when the position was opened. Similar-regime evidence adjusts future strategy weights conservatively.
+5. The final paper plan combines portfolio consensus, adaptive strategy reliability, current news, technical/ML probability, and the evolution model.
+6. The customer budget, current signed share quantities, and Low/Medium/High risk preference produce exact simulated buy, sell, short, or cover quantities plus leverage, stop-loss, and take-profit levels.
+
+Current news is never copied backward across historical K-lines. Historical model training uses technical features, while the latest news feature is applied as a real-time decision overlay. This avoids evaluating today's headline against prices that occurred before the headline existed.
 
 ## Schwab link
 
@@ -293,4 +309,30 @@ python -m scripts.deploy_preflight
 
 The Docker image intentionally runs one Shiny server process, so every connected user shares one upstream market stream. If the service is later scaled to multiple containers, move the feed hub and latest snapshots to a dedicated ingestion service plus Redis/pub-sub so the deployment still has one logical upstream stream.
 
-The `data/` directory is runtime state and is excluded from Git. Production paper-trade history therefore needs a persistent volume or managed database; otherwise a container replacement will reset CSV history.
+The `data/` directory is runtime state and is excluded from Git. Mount it persistently at `/app/data` before deploying. It contains the website account database, user paper positions and margin records, and the shared scanner cache.
+
+The market pages allow guest access. Register or sign in with an email and password to use a personal paper account. Email delivery and password reset are not configured. Create the owner account on the server before opening public registration:
+
+```sh
+python -m scripts.create_site_admin owner@example.com
+```
+
+Run that command inside the same deployment and persistent data volume as the app. The administrator uses the existing local manual paper records and can access the Schwab and developer tabs. Regular accounts get separate paper records. Serve public deployments over HTTPS, set `AUTH_SECURE_COOKIE=true`, and forward the public host through the reverse proxy.
+
+### Deploy on a VPS with Docker Compose
+
+Install Docker Engine and its Compose plugin. Point a DNS A record for your website hostname to the VPS public IPv4 address and allow inbound TCP 80 and 443. The included Caddy config obtains and renews TLS certificates. Shiny's port 8000 stays on the Compose network. Keep that network limited to trusted services because Shiny trusts the forwarded client address from Caddy.
+
+In a fresh checkout on the server, set `SITE_DOMAIN=market.example.com` in the project-root `.env`. Put provider credentials in `data/.env`, in a private host directory such as one created with `install -d -m 700 data`. Use `.env.example` as the template and restrict the file to mode 600. The container loads this file at `/app/data/.env`, so OAuth refresh writes survive redeployment. Compose enables secure login cookies and disables live order execution.
+
+```sh
+sudo docker compose config --quiet
+sudo docker compose up -d --build app
+sudo docker compose exec app python -m scripts.create_site_admin owner@example.com
+sudo docker compose up -d caddy
+sudo docker compose ps
+```
+
+Create the administrator once, before starting Caddy. Open the configured hostname over HTTPS and check guest access, sign-in, and the administrator tab. Set up market data credentials that are approved for your intended audience before enabling public live data. Keep backups of `data/` private because they contain credentials and user records.
+
+For updates, run `git pull --ff-only` and `sudo docker compose up -d --build` in the same checkout. Preserve the host `data/` directory and the Caddy volumes. If you edit only the Caddyfile, reload it with `sudo docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile`.

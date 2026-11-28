@@ -1,0 +1,28 @@
+services:
+  app:
+    build: .
+    environment:
+      APP_ENV_FILE: /app/data/.env
+      AUTH_SECURE_COOKIE: "true"
+      ALLOW_LIVE_TRADING: "false"
+      FORWARDED_ALLOW_IPS: "*"
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      SITE_DOMAIN: "${SITE_DOMAIN:?Set SITE_DOMAIN to your public hostname in .env}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

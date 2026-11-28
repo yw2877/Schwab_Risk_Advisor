@@ -4,8 +4,6 @@ import argparse
 import base64
 import gzip
 import json
-import os
-import shutil
 import sys
 import urllib.error
 import urllib.parse
@@ -15,13 +13,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from connectors.config import env, load_dotenv  # noqa: E402
+from connectors.config import env, env_file_path, load_dotenv  # noqa: E402
+from connectors.schwab_auth import update_env_file  # noqa: E402
 
 
 AUTH_URL = "https://api.schwabapi.com/v1/oauth/authorize"
 TOKEN_URL = "https://api.schwabapi.com/v1/oauth/token"
 ACCOUNT_NUMBERS_URL = "https://api.schwabapi.com/trader/v1/accounts/accountNumbers"
-ENV_PATH = ROOT / ".env"
+ENV_PATH = env_file_path(ROOT / ".env")
 
 
 PROFILE_KEYS = {
@@ -186,31 +185,7 @@ def fetch_account_hash(keys: dict[str, str], access_token: str | None = None) ->
 def update_env(values: dict[str, str]) -> None:
     if not ENV_PATH.exists():
         raise SystemExit(".env not found.")
-    lines = ENV_PATH.read_text(encoding="utf-8").splitlines()
-    seen = set()
-    out = []
-    for line in lines:
-        if "=" not in line or line.strip().startswith("#"):
-            out.append(line)
-            continue
-        key, _ = line.split("=", 1)
-        key = key.strip()
-        if key in values:
-            out.append(f"{key}={values[key]}")
-            seen.add(key)
-        else:
-            out.append(line)
-    for key, value in values.items():
-        if key not in seen:
-            out.append(f"{key}={value}")
-    backup_path = ENV_PATH.with_name(f"{ENV_PATH.name}.oauth-backup")
-    temp_path = ENV_PATH.with_name(f".{ENV_PATH.name}.{os.getpid()}.tmp")
-    shutil.copy2(ENV_PATH, backup_path)
-    try:
-        temp_path.write_text("\n".join(out) + "\n", encoding="utf-8")
-        os.replace(temp_path, ENV_PATH)
-    finally:
-        temp_path.unlink(missing_ok=True)
+    update_env_file(values, ENV_PATH)
 
 
 def main() -> None:

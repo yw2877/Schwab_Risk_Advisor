@@ -13,6 +13,18 @@ from engine.margin_simulator import MarginConfig, classify_borrow, ensure_margin
 
 PORTFOLIO_FILE = Path("data/ai_portfolio_trades.csv")
 
+CONTEXT_COLUMNS = [
+    "news_score",
+    "ensemble_probability",
+    "evolved_score",
+    "atr_pct",
+    "volatility",
+    "news_regime",
+    "trend_regime",
+    "volatility_regime",
+    "news_analysis_mode",
+]
+
 
 @dataclass
 class PortfolioConfig:
@@ -50,6 +62,7 @@ def empty_portfolio_trades() -> pd.DataFrame:
             "borrow_class",
             "borrow_rate",
             "maintenance_rate",
+            *CONTEXT_COLUMNS,
             "closed_at",
             "exit_price",
         ]
@@ -62,15 +75,31 @@ def read_portfolio_trades() -> pd.DataFrame:
     df = pd.read_csv(PORTFOLIO_FILE)
     if "portfolio" not in df.columns:
         df["portfolio"] = "Legacy AI Portfolio"
-    for col in ["quantity", "entry_price", "current_price", "target_weight", "notional", "unrealized_pnl", "realized_pnl", "return_pct", "score"]:
+    for column in empty_portfolio_trades().columns:
+        if column not in df.columns:
+            df[column] = "" if column in {"news_regime", "trend_regime", "volatility_regime", "news_analysis_mode"} else pd.NA
+    for col in ["quantity", "entry_price", "current_price", "target_weight", "notional", "unrealized_pnl", "realized_pnl", "return_pct", "score", "news_score", "ensemble_probability", "evolved_score", "atr_pct", "volatility"]:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
+    for col in ["trade_id", "created_at", "portfolio", "symbol", "side", "agent", "status", "rationale", "exit_reason", "borrow_class", "news_regime", "trend_regime", "volatility_regime", "news_analysis_mode", "closed_at"]:
+        if col in df.columns:
+            df[col] = df[col].fillna("").astype(object)
     return ensure_margin_trade_columns(df)
 
 
 def save_portfolio_trades(df: pd.DataFrame) -> None:
     PORTFOLIO_FILE.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(PORTFOLIO_FILE, index=False)
+
+
+def _append_trade_rows(trades: pd.DataFrame, rows: list[dict[str, object]]) -> pd.DataFrame:
+    if not rows:
+        return trades
+    incoming = pd.DataFrame(rows)
+    if trades.empty:
+        return incoming
+    incoming = incoming.drop(columns=[column for column in incoming.columns if incoming[column].isna().all()])
+    return pd.concat([trades, incoming], ignore_index=True)
 
 
 def start_new_portfolio_run(plan: pd.DataFrame, prices: dict[str, float]) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -88,10 +117,19 @@ def start_new_portfolio_run(plan: pd.DataFrame, prices: dict[str, float]) -> tup
         }
         close_mask = trades["status"].eq("OPEN") & trades["portfolio"].isin(current_profiles)
         for idx, trade in trades[close_mask].iterrows():
-            trades.loc[idx, "status"] = "ARCHIVED"
-            trades.loc[idx, "exit_reason"] = f"Archived when a new AI portfolio run started at {now}."
+            entry_price = float(trade.get("entry_price", 0.0) or 0.0)
+            exit_price = float(prices.get(str(trade["symbol"]), trade.get("current_price", entry_price)) or entry_price)
+            direction = 1.0 if str(trade.get("side", "LONG")).upper() == "LONG" else -1.0
+            realized = (exit_price - entry_price) * float(trade.get("quantity", 0.0) or 0.0) * direction
+            trades.loc[idx, "status"] = "CLOSED"
+            trades.loc[idx, "current_price"] = exit_price
+            trades.loc[idx, "exit_price"] = exit_price
+            trades.loc[idx, "closed_at"] = now
+            trades.loc[idx, "exit_reason"] = f"Closed when a new AI portfolio run started at {now}."
+            trades.loc[idx, "realized_pnl"] = realized
+            trades.loc[idx, "return_pct"] = ((exit_price / entry_price) - 1.0) * direction if entry_price > 0 else 0.0
             trades.loc[idx, "unrealized_pnl"] = 0.0
-            events.append({"portfolio": trade["portfolio"], "symbol": trade["symbol"], "event": "archived", "side": trade["side"]})
+            events.append({"portfolio": trade["portfolio"], "symbol": trade["symbol"], "event": "closed_previous_run", "side": trade["side"]})
     new_rows = []
     if not plan.empty:
         for row in plan.itertuples():
@@ -119,13 +157,14 @@ def start_new_portfolio_run(plan: pd.DataFrame, prices: dict[str, float]) -> tup
                     "borrow_class": getattr(row, "borrow_class", "EASY"),
                     "borrow_rate": getattr(row, "borrow_rate", 0.0),
                     "maintenance_rate": getattr(row, "maintenance_rate", 0.25),
+                    **{column: getattr(row, column, "" if column.endswith("regime") or column == "news_analysis_mode" else 0.0) for column in CONTEXT_COLUMNS},
                     "closed_at": "",
                     "exit_price": pd.NA,
                 }
             )
             events.append({"portfolio": row.portfolio, "symbol": row.symbol, "event": "opened_new_run", "side": row.side})
     if new_rows:
-        trades = pd.concat([trades, pd.DataFrame(new_rows)], ignore_index=True) if not trades.empty else pd.DataFrame(new_rows)
+        trades = _append_trade_rows(trades, new_rows)
     save_portfolio_trades(trades)
     return trades, pd.DataFrame(events)
 
@@ -150,7 +189,9 @@ def score_watchlist_opportunities(agent_rows: pd.DataFrame) -> pd.DataFrame:
         direction = "LONG" if long_score >= short_score else "SHORT"
         raw_score = max(long_score, short_score)
         agreement = max(len(long_group), len(short_group)) / max(1, len(group))
-        score = raw_score * 0.70 + agreement * 0.25 - risk_penalty
+        news_score = float(pd.to_numeric(group.get("news_score", pd.Series([0.0])), errors="coerce").fillna(0.0).mean())
+        news_alignment = news_score if direction == "LONG" else -news_score
+        score = raw_score * 0.66 + agreement * 0.25 + news_alignment * 0.12 - risk_penalty
         best_group = long_group if direction == "LONG" else short_group
         if best_group.empty:
             best_agent = "No active agent"
@@ -168,6 +209,23 @@ def score_watchlist_opportunities(agent_rows: pd.DataFrame) -> pd.DataFrame:
                 "short_score": round(short_score, 3),
                 "agent_agreement": round(agreement, 3),
                 "risk_penalty": round(risk_penalty, 3),
+                "news_score": round(news_score, 4),
+                "ensemble_probability": round(
+                    float(pd.to_numeric(group.get("ensemble_probability", pd.Series([0.5])), errors="coerce").fillna(0.5).mean()),
+                    4,
+                ),
+                "atr_pct": round(
+                    float(pd.to_numeric(group.get("atr_pct", pd.Series([0.03])), errors="coerce").fillna(0.03).mean()),
+                    5,
+                ),
+                "volatility": round(
+                    float(pd.to_numeric(group.get("volatility", pd.Series([0.0])), errors="coerce").fillna(0.0).mean()),
+                    5,
+                ),
+                "news_headlines": str(group["news_headlines"].dropna().iloc[0]) if "news_headlines" in group and not group["news_headlines"].dropna().empty else "",
+                "news_keywords": str(group["news_keywords"].dropna().iloc[0]) if "news_keywords" in group and not group["news_keywords"].dropna().empty else "",
+                "news_count": int(float(pd.to_numeric(group.get("news_count", pd.Series([0])), errors="coerce").fillna(0).max())),
+                "market_source": str(group["market_source"].dropna().iloc[0]) if "market_source" in group and not group["market_source"].dropna().empty else "",
                 "evolved_score": round(evolved_score, 4),
                 "evolved_decision": evolved_decision,
                 "best_agent": best_agent,
@@ -175,6 +233,14 @@ def score_watchlist_opportunities(agent_rows: pd.DataFrame) -> pd.DataFrame:
             }
         )
     return pd.DataFrame(rows).sort_values("score", ascending=False)
+
+
+def _regime_labels(news_score: float, ensemble_probability: float, volatility: float, atr_pct: float) -> tuple[str, str, str]:
+    news_regime = "POSITIVE" if news_score >= 0.20 else "NEGATIVE" if news_score <= -0.20 else "NEUTRAL"
+    trend_regime = "BULLISH" if ensemble_probability >= 0.58 else "BEARISH" if ensemble_probability <= 0.42 else "MIXED"
+    risk_level = max(abs(float(volatility or 0.0)), abs(float(atr_pct or 0.0)))
+    volatility_regime = "HIGH" if risk_level >= 0.055 else "LOW" if risk_level <= 0.020 else "NORMAL"
+    return news_regime, trend_regime, volatility_regime
 
 
 def build_portfolio_plan(opportunities: pd.DataFrame, prices: dict[str, float], config: PortfolioConfig, portfolio_name: str = "AI Long/Short Portfolio") -> pd.DataFrame:
@@ -213,6 +279,17 @@ def build_portfolio_plan(opportunities: pd.DataFrame, prices: dict[str, float], 
         )
         if row.selected_side == "SHORT" and borrow_class == "UNAVAILABLE":
             continue
+        news_score = float(getattr(row, "composite_news_score", getattr(row, "news_score", 0.0)) or 0.0)
+        ensemble_probability = float(getattr(row, "ensemble_probability", 0.5) or 0.5)
+        evolved_score = float(getattr(row, "evolved_score", 0.0) or 0.0)
+        atr_pct = float(getattr(row, "atr_pct", 0.03) or 0.03)
+        volatility = float(getattr(row, "volatility", 0.0) or 0.0)
+        news_regime, trend_regime, volatility_regime = _regime_labels(
+            news_score,
+            ensemble_probability,
+            volatility,
+            atr_pct,
+        )
         rows.append(
             {
                 "portfolio": portfolio_name,
@@ -228,6 +305,15 @@ def build_portfolio_plan(opportunities: pd.DataFrame, prices: dict[str, float], 
                 "borrow_class": borrow_class if row.selected_side == "SHORT" else "N/A",
                 "borrow_rate": borrow_rate if row.selected_side == "SHORT" else 0.0,
                 "maintenance_rate": maintenance_rate if row.selected_side == "SHORT" else margin_config.maintenance_long_rate,
+                "news_score": round(news_score, 4),
+                "ensemble_probability": round(ensemble_probability, 4),
+                "evolved_score": round(evolved_score, 4),
+                "atr_pct": round(atr_pct, 5),
+                "volatility": round(volatility, 5),
+                "news_regime": news_regime,
+                "trend_regime": trend_regime,
+                "volatility_regime": volatility_regime,
+                "news_analysis_mode": str(getattr(row, "news_analysis_mode", "lexical NLP fallback")),
             }
         )
     return pd.DataFrame(rows)
@@ -258,9 +344,11 @@ def _profile_opportunities(name: str, opportunities: pd.DataFrame, config: Portf
     elif name == "AI News-Driven Portfolio":
         filtered = out[agent_text.str.contains("news|sentiment", regex=True) | reason_text.str.contains("news|sentiment", regex=True)]
         out = filtered.copy() if not filtered.empty else out.copy()
-        if "news_score" in out:
-            out["score"] = (out["score"].astype(float) * 0.45 + out["news_score"].abs().astype(float) * 0.55).clip(0, 1)
-            out = out.sort_values(["news_score", "score"], ascending=False)
+        news_column = "composite_news_score" if "composite_news_score" in out else "news_score"
+        if news_column in out:
+            directional_news = np.where(out["selected_side"].eq("LONG"), out[news_column].astype(float), -out[news_column].astype(float))
+            out["score"] = (out["score"].astype(float) * 0.45 + np.clip(directional_news, 0, 1) * 0.55).clip(0, 1)
+            out = out.assign(_directional_news=directional_news).sort_values(["_directional_news", "score"], ascending=False).drop(columns=["_directional_news"])
         else:
             out = out.sort_values("score", ascending=False)
     elif name == "AI Momentum Portfolio":
@@ -338,7 +426,7 @@ def apply_portfolio_plan(plan: pd.DataFrame, prices: dict[str, float]) -> tuple[
         key = (portfolio, trade["symbol"], trade["side"])
         if key in desired:
             target = plan_by_key[key]
-            for col in ["agent", "quantity", "target_weight", "notional", "score", "rationale", "borrow_class", "borrow_rate", "maintenance_rate"]:
+            for col in ["agent", "quantity", "target_weight", "notional", "score", "rationale", "borrow_class", "borrow_rate", "maintenance_rate", *CONTEXT_COLUMNS]:
                 trades.loc[idx, col] = getattr(target, col)
             events.append({"portfolio": portfolio, "symbol": trade["symbol"], "event": "rebalanced", "side": trade["side"]})
             continue
@@ -382,6 +470,7 @@ def apply_portfolio_plan(plan: pd.DataFrame, prices: dict[str, float]) -> tuple[
                 "borrow_class": getattr(row, "borrow_class", "EASY"),
                 "borrow_rate": getattr(row, "borrow_rate", 0.0),
                 "maintenance_rate": getattr(row, "maintenance_rate", 0.25),
+                **{column: getattr(row, column, "" if column.endswith("regime") or column == "news_analysis_mode" else 0.0) for column in CONTEXT_COLUMNS},
                 "closed_at": "",
                 "exit_price": pd.NA,
             }
@@ -389,7 +478,7 @@ def apply_portfolio_plan(plan: pd.DataFrame, prices: dict[str, float]) -> tuple[
         events.append({"portfolio": row.portfolio, "symbol": row.symbol, "event": "opened", "side": row.side})
 
     if new_rows:
-        trades = pd.concat([trades, pd.DataFrame(new_rows)], ignore_index=True) if not trades.empty else pd.DataFrame(new_rows)
+        trades = _append_trade_rows(trades, new_rows)
     trades = mark_portfolio_to_market(trades, prices)
     save_portfolio_trades(trades)
     return trades, pd.DataFrame(events)

@@ -52,11 +52,12 @@ class RealtimePnLTracker:
     def replace_ai_positions(self, trades: pd.DataFrame, reset_history: bool = False) -> None:
         self._replace_positions("ai", trades, "portfolio", reset_history)
 
-    def replace_manual_positions(self, trades: pd.DataFrame, reset_history: bool = False) -> None:
+    def replace_manual_positions(self, trades: pd.DataFrame, reset_history: bool = False, *, owner_id: str | None = None) -> None:
         frame = trades.copy()
         if not frame.empty and "account" not in frame.columns:
             frame["account"] = "Manual Paper Account"
-        self._replace_positions("manual", frame, "account", reset_history)
+        scope = f"manual:{owner_id}" if owner_id else "manual"
+        self._replace_positions(scope, frame, "account", reset_history)
 
     def _replace_positions(self, scope: str, trades: pd.DataFrame, book_column: str, reset_history: bool) -> None:
         books: dict[str, list[RealtimePosition]] = {}
@@ -65,7 +66,7 @@ class RealtimePnLTracker:
             if "status" in frame.columns:
                 frame = frame[frame["status"].fillna("").astype(str).str.upper().eq("OPEN")]
             for row in frame.to_dict("records"):
-                default_book = "Manual Paper Account" if scope == "manual" else "AI Portfolio"
+                default_book = "AI Portfolio" if scope == "ai" else "Manual Paper Account"
                 book = str(row.get(book_column) or default_book)
                 symbol = str(row.get("symbol") or "").upper()
                 try:

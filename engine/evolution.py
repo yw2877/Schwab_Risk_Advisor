@@ -353,14 +353,24 @@ def bootstrap_model_metrics(
     rows = []
     if len(clean) <= cfg.horizon_bars + 60:
         return pd.DataFrame()
+    has_historical_news = "news_score" in clean.columns and pd.to_numeric(
+        clean["news_score"], errors="coerce"
+    ).dropna().nunique() > 1
     for spec in MODEL_SPECS:
+        # A current headline score copied across old K-lines is not historical
+        # news and must not be used to backtest the news model. News Pulse learns
+        # only from timestamped live predictions until a historical news store
+        # is available.
+        if spec["model_id"] == "news_pulse" and not has_historical_news:
+            continue
         outcomes = []
         returns = []
         for idx in range(60, len(clean) - cfg.horizon_bars):
             history = clean.iloc[: idx + 1]
             row = clean.iloc[idx]
+            row_news_score = float(row.get("news_score", 0.0)) if has_historical_news else 0.0
             prediction, confidence, _ = _predict_from_row(
-                spec["model_id"], row, history, news_score, ensemble_probability, cfg.min_move
+                spec["model_id"], row, history, row_news_score, ensemble_probability, cfg.min_move
             )
             future_ret = float(clean.loc[idx + cfg.horizon_bars, "Close"] / row["Close"] - 1)
             actual = _classify_return(future_ret, cfg.min_move)
